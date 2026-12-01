@@ -26,6 +26,43 @@ export interface ModelChange {
   effort_to?: string | null;
 }
 
+/** A limit an agent broke in a turn: a file it changed, or a command it ran. */
+export interface Breach {
+  kind: "path" | "command";
+  what: string;
+  why: string;
+}
+
+/** What the tool holds one agent to. */
+export interface Limits {
+  allow_paths?: string[];
+  deny_paths?: string[];
+  deny_commands?: string[];
+  token_budget?: number;
+  max_turns?: number;
+  on_breach?: "flag" | "stop";
+}
+
+/** How far the lead may go without asking the owner. Empty: no ceiling. */
+export interface Policy {
+  max_sandbox?: string;
+  network?: boolean;
+  max_agents?: number;
+  models?: string[];
+}
+
+/** Something the lead asked for that the policy does not allow, for the owner to decide. */
+export interface OwnerRequest {
+  id: string;
+  why: string;
+  summary: string;
+  by: string;
+  ts: number;
+  status: "pending" | "approved" | "refused";
+  note?: string;
+  done?: string;
+}
+
 export interface AgentSummary {
   name: string;
   role: string;
@@ -57,6 +94,13 @@ export interface AgentSummary {
   quiet?: number | null;
   /** While a turn runs: the work-graph task it was briefed with. */
   node?: { graph: string; id: string } | null;
+  limits?: Limits;
+  /** Rules for this agent alone, and for its group. The project's are in TeamState.project.rules. */
+  rules_own?: string;
+  rules_group?: string;
+  /** Limits broken so far, and in its last turn. */
+  breaches?: number;
+  last_breaches?: Breach[];
   thread_id?: string | null;
   add_dirs?: string[];
   mcp?: string[];
@@ -120,6 +164,9 @@ export interface Turn {
   usage?: Usage;
   error?: string;
   full_prompt?: string;
+  /** Files the turn changed in the agent's folder, as found on disk afterwards. */
+  changed?: string[];
+  breaches?: Breach[];
 }
 
 export interface TeamEvent {
@@ -341,6 +388,8 @@ export interface TeamState {
   now: number;
   /** False when the server was started read-only: the page shows, and offers no controls. */
   controls?: boolean;
+  policy?: Policy;
+  requests?: OwnerRequest[];
   project: Project;
   agents: AgentSummary[];
   events: TeamEvent[];

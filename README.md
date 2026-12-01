@@ -29,6 +29,11 @@ Antigravity) from one lead session, for any project, and watch them work.
   another column, gives it to an agent, and accepts or sends back graph
   tasks. Each action wakes the agent it concerns and lands in the lead's
   inbox.
+- **Guardrails.** Rules per project, group and agent, handed over again
+  when they change. Limits the tool checks: where an agent may write, what
+  it must not run, its token budget and turn count; every turn is compared
+  with what really changed on disk. A policy sets how far the lead may go;
+  anything beyond it waits for the owner's approval on the dashboard.
 - **Artifacts.** Hand an agent a design board, a prototype or a document
   (`--artifact`): it gets the files, the notes as text, and a picture of
   the page. Claude artifacts are saved to a folder by the lead first.

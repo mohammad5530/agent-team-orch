@@ -34,7 +34,15 @@ for the lead and the agents, and a live dashboard.
   is on the board; the changes themselves are files in the project's own
   `openspec/` folder), `artifacts/` (designs and documents handed to
   agents), `owner/` (what the owner did on the dashboard, for the lead's
-  inbox) and `worktrees/`.
+  inbox), `rules/` (group rules), `policy.json` and `requests/` (the
+  owner's ceiling and what waits for the owner) and `worktrees/`.
+- Guardrails have three layers, and a change must keep them apart: rules
+  are text for the agent (`rules_text`), limits are checked by the tool
+  (`path_breach`, `command_breach`, the scope check at the end of
+  `run_turn`), policy binds the lead (`policy_refusal`, requests). A limit
+  must never rest on the agent's word alone, and nothing an agent or the
+  lead can call may change the policy or decide a request without the
+  owner (`ACTING == "owner"`, or the explicit `--owner` flag).
 - Every lead command that is useful to an agent or to a lead AI is also an
   MCP tool: add new ones to `mcp_tools()` beside the command. A tool call
   runs the command and returns what it printed, so commands must print

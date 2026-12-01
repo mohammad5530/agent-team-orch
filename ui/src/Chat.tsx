@@ -530,6 +530,34 @@ function TurnView({ t, agent, scope }: { t: Turn; agent: AgentSummary; scope: Ch
               startedAt={(now?.since ?? t.started) * 1000}
             />
           )}
+          {t.breaches && t.breaches.length > 0 && (
+            <div role="alert" className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-[13px] leading-relaxed">
+              <p className="m-0 font-medium text-amber-800 dark:text-amber-300">
+                This turn tripped {t.breaches.length} of {agent.name}'s limits (done, or tried and blocked)
+              </p>
+              <ul className="m-0 mt-1.5 flex list-none flex-col gap-1 p-0">
+                {t.breaches.map((b, i) => (
+                  <li key={i} className="min-w-0 break-words">
+                    <span className="font-mono text-[12px]">{b.kind === "command" ? `$ ${prettyCommand(b.what)}` : b.what}</span>
+                    <span className="text-muted-foreground"> · {b.why}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {!running && t.changed && t.changed.length > 0 && (
+            <details className="rounded-xl border border-border px-4 py-2 text-[12.5px]">
+              <summary className="cursor-pointer text-muted-foreground">
+                {t.changed.length} file{t.changed.length === 1 ? "" : "s"} changed on disk in this turn (checked by the tool, not taken from the report)
+              </summary>
+              <ul className="m-0 mt-2 flex list-none flex-col gap-0.5 p-0 font-mono text-[12px]">
+                {t.changed.slice(0, 80).map((f) => (
+                  <li key={f} className={cn("break-all", t.breaches?.some((b) => b.what === f) && "text-amber-700 dark:text-amber-300")}>{f}</li>
+                ))}
+                {t.changed.length > 80 && <li className="font-sans text-muted-foreground">and {t.changed.length - 80} more</li>}
+              </ul>
+            </details>
+          )}
           {t.status === "failed" && t.error && <Problem>The turn failed: {t.error}</Problem>}
           {t.status === "stopped" && <p className="m-0 text-[12.5px] text-muted-foreground">The lead stopped this turn.</p>}
         </div>

@@ -6,12 +6,14 @@ import { UsageMeter } from "@/components/arc/usage-meter/usage-meter";
 import { AgentFleet, type FleetAgent } from "@/components/ui/knowns/agent-fleet/agent-fleet";
 import { AgentLanes } from "@/components/ui/knowns/agent-lanes/agent-lanes";
 import { Badge } from "@/components/ui/knowns/badge";
+import { Button } from "@/components/ui/knowns/button";
 import { Empty } from "@/components/ui/knowns/empty";
 import { Progress } from "@/components/ui/knowns/progress";
 import { SegmentedControl } from "@/components/ui/knowns/segmented-control";
 import type { Actor, ActorState, Task } from "@/lib/knowns/types";
 import { ago, k, type AgentSummary, type Overview as OverviewData, type StageId, type TeamState } from "./api";
 import { AgentLogo, backendIcon } from "./Chat";
+import { Said, useAct } from "./Controls";
 import { Arc, Cmd, Section, type TeamScope } from "./kit";
 
 const FLEET: Record<AgentSummary["state"], FleetAgent["state"]> = { running: "running", starting: "running", waiting: "waiting", pending: "queued", failed: "failed", stopped: "stopped", idle: "done" };
@@ -36,6 +38,74 @@ const firstLine = (s: string, n = 90) => {
 };
 
 const Panel = ({ children, className }: { children: React.ReactNode; className?: string }) => <div className={`min-w-0 rounded-2xl border border-border bg-card shadow-xs ${className ?? ""}`}>{children}</div>;
+
+const SANDBOX_WORDS: Record<string, string> = { "read-only": "Read only", "workspace-write": "Write in its folder", "danger-full-access": "Full access" };
+
+/** The owner's side of the guardrails: requests to decide, the ceiling on the lead, and limits agents broke. */
+function Guardrails({ project, team, scope }: { project: string; team: TeamState; scope: TeamScope }) {
+  const { run, busy, said } = useAct(project);
+  const pol = team.policy ?? {};
+  const pending = (team.requests ?? []).filter((r) => r.status === "pending");
+  const decided = (team.requests ?? []).filter((r) => r.status !== "pending").slice(-3).reverse();
+  const broke = team.agents.filter((a) => (a.last_breaches?.length ?? 0) > 0);
+  const can = !!scope.controls;
+  return (
+    <Section title="Guardrails">
+      <div className="flex min-w-0 flex-col rounded-2xl border border-border bg-card shadow-xs">
+        {pending.map((r) => (
+          <div key={r.id} className="flex flex-col gap-2 border-b border-border bg-amber-500/5 px-4 py-3 text-[13px]">
+            <p className="m-0 flex items-center gap-2">
+              <Badge size="sm" tone="warning">{r.id}</Badge>
+              <span className="font-medium">Waiting for your decision</span>
+            </p>
+            <p className="m-0 leading-relaxed">
+              {r.summary}. <span className="text-muted-foreground">Your policy does not allow {r.why}.</span>
+            </p>
+            {can && (
+              <div className="flex items-center gap-2">
+                <Button size="sm" loading={busy === `ok-${r.id}`} disabled={!!busy} onClick={() => run("request_approve", { id: r.id }, `ok-${r.id}`)}>Approve</Button>
+                <Button size="sm" variant="secondary" loading={busy === `no-${r.id}`} disabled={!!busy} onClick={() => run("request_deny", { id: r.id }, `no-${r.id}`)}>Refuse</Button>
+              </div>
+            )}
+          </div>
+        ))}
+        {broke.map((a) => (
+          <button key={a.name} type="button" onClick={() => scope.onPick(a.name)} className="flex cursor-pointer flex-col gap-1 border-b border-border px-4 py-3 text-left text-[13px] hover:bg-muted/40">
+            <span className="flex items-center gap-2">
+              <AgentLogo backend={a.backend} size="sm" />
+              <span className="font-medium">{a.name}</span>
+              <Badge size="sm" tone="warning">tripped {a.last_breaches!.length} limit{a.last_breaches!.length === 1 ? "" : "s"} in its last turn</Badge>
+            </span>
+            <span className="line-clamp-2 break-all font-mono text-[11.5px] text-muted-foreground">{a.last_breaches!.map((b) => b.what).join(" · ")}</span>
+          </button>
+        ))}
+        <div className="flex flex-col gap-2.5 px-4 py-3 text-[12.5px]">
+          <p className="m-0 text-muted-foreground">What the lead may give an agent without asking you</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {["read-only", "workspace-write", "danger-full-access"].map((s) => (
+              <Button key={s} size="xs" variant={(pol.max_sandbox ?? "danger-full-access") === s ? "primary" : "secondary"} disabled={!can || !!busy} onClick={() => run("policy_set", { max_sandbox: s })} title={`The lead may grant up to: ${SANDBOX_WORDS[s]}`}>
+                {SANDBOX_WORDS[s]}
+              </Button>
+            ))}
+          </div>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={pol.network !== false} disabled={!can || !!busy} onChange={(e) => run("policy_set", { network: e.target.checked })} className="size-3.5 accent-[color:var(--kn-accent,var(--primary))]" />
+            Network access for agents
+          </label>
+          {pol.models?.length ? <p className="m-0">Models: <span className="font-mono">{pol.models.join(", ")}</span></p> : null}
+          {pol.max_agents ? <p className="m-0">At most {pol.max_agents} agents</p> : null}
+          <Said said={said} />
+          {!said && <p className="m-0 leading-relaxed text-muted-foreground">Anything the lead asks for beyond this is held and shown here for you to approve or refuse.</p>}
+          {decided.map((r) => (
+            <p key={r.id} className="m-0 text-muted-foreground">
+              {r.id} {r.status}: {r.summary}
+            </p>
+          ))}
+        </div>
+      </div>
+    </Section>
+  );
+}
 
 /** The whole project on one page: who is working, what waits on the lead, what it costs, where the plan stands. */
 export function Overview({ project, team, data, scope, now, go }: { project: string; team: TeamState | null; data: OverviewData | null; scope: TeamScope; now: number; go: (view: "specs" | "graph", ...item: string[]) => void }) {
@@ -170,6 +240,7 @@ export function Overview({ project, team, data, scope, now, go }: { project: str
           </div>
 
           <div className="flex min-w-0 flex-col gap-6">
+            <Guardrails project={project} team={team} scope={scope} />
             <Section title="Work graphs" aside={<button type="button" onClick={() => go("graph")} className="cursor-pointer text-[12px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">Open</button>}>
               {data.graphs.length ? (
                 <Panel className="flex flex-col">

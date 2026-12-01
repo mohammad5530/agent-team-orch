@@ -30,6 +30,7 @@ prints this guide. Every command is also an MCP tool (see "MCP tools").
 | Spec change | What to build and why: a proposal, tasks, and requirements with scenarios (OpenSpec files in the project) | `team spec ...` |
 | Work graph | Who does what in which order: tasks with dependencies, briefed to agents by autopilot | `team dag ...` |
 | Artifact | A design, prototype or document an agent builds from | `team artifact ...`, `--artifact` |
+| Guardrails | Rules in words, limits the tool checks, and the owner's ceiling on you | `team rules`, `team limit`, `team policy`, `team requests` |
 | Dashboard | Everything live in the browser, with controls for the owner | `team app` |
 
 ## Start
@@ -57,6 +58,7 @@ owner may have acted, since you last looked.
 | A feature that is both | A spec change for the what, a work graph for the who and when: `team dag new --from-spec CHANGE`, or tasks with `--spec CHANGE` |
 | "Build this design" (a board, a prototype, a Claude artifact) | Add it as an **artifact** and hand it over with the brief or the graph task |
 | Many agents | Groups, a worktree per writing agent, a turn cap, a token budget ("Running a large team") |
+| An agent that must stay inside a boundary | Rules for it alone, and limits the tool checks ("Guardrails") |
 
 ## The loop
 
@@ -218,6 +220,64 @@ chat).
   fixed headings: Done, Changed files, How to see or check it, Not
   finished or not verified, Questions and decisions.
 
+## Guardrails
+
+Three layers. You write the first two; the third binds you.
+
+**Rules are words.** Every agent is given the project's rules (`RULES.md`,
+`team project rules`), the rules of its group, and its own. Use them for
+conventions and scope: how to work, what to leave alone, who to ask.
+
+```bash
+team rules web-1 --add "Do not add dependencies without asking."
+team rules --group web --add "Never edit files under server/."
+team rules web-1                                # everything it works under, limits included
+team spawn web-2 --rule "Ask before touching the router." --rules extra-rules.md --file brief.md
+```
+
+A rule you change reaches each agent it concerns with its next message,
+also in a thread that is already running. It does not wake an idle agent.
+
+**Limits are checked by the tool.** Use them for what must hold even if
+the agent ignores its instructions.
+
+```bash
+team limit web-1 --allow-path src/web --allow-path docs   # it may change files only there
+team limit web-1 --deny-path src/web/vendor              # and never this
+team limit web-1 --deny-command "git push" --deny-command "npm publish" --on-breach stop
+team limit web-1 --token-budget 2000000 --max-turns 20    # 0 lifts either
+team limit web-1                                          # show; --clear starts over
+```
+
+The same options work on `team spawn`. What each one does:
+
+| Limit | How it is held |
+| --- | --- |
+| `--deny-path`, `--deny-command` | Refused by the CLI itself on Claude Code and Antigravity. Codex has no such rule: there it is checked, not prevented |
+| `--allow-path` | No CLI can enforce "only here" on its own. Give a Codex agent a narrow folder (`--cwd`, `--worktree`) when it must be prevented |
+| every path limit | **After each turn the tool compares what changed on disk** in the agent's folder with its limits, whatever its report says |
+| `--deny-command` | Every command of a turn is read from its stream as it starts. `--on-breach stop` ends the turn at the first one; the default reports it |
+| `--token-budget`, `--max-turns` | A turn does not start once it is used up |
+
+A tripped limit (done, or tried and blocked) is a `GUARDRAIL` line in your
+inbox, wakes your `team wait`, shows on the agent's chat and the Overview
+page, and sends its graph task to review even in an auto-accept graph.
+Read what happened (`team log NAME`), undo what should not stand, and
+tighten the brief, the rule or the folder. The check sees the agent's own
+folder; two agents sharing one checkout can be blamed for each other's
+files, which is one more reason for a worktree each. Each turn's record
+also lists the files it really changed, next to what its report claims.
+
+**Policy is the owner's ceiling on you**: the widest permissions you may
+give, whether agents get network, which models, how many agents.
+`team policy` shows it. When you ask for more (`spawn` or `set` beyond
+it), the command fails and is **filed as a request**; the owner approves
+or refuses it on the dashboard, and `REQUEST R3 approved` or `refused`
+arrives in your inbox. An approved request is carried out by itself: do
+not run the command again. Never change the policy or decide a request
+yourself; `--owner` on those commands is for when the owner tells you the
+exact change to make. `team requests` lists what is waiting.
+
 ## Specs: what to build (OpenSpec)
 
 The project's `openspec/` folder holds **specs** (what the system does, as
@@ -323,6 +383,8 @@ signed `owner`, and ends your `team wait` like any other news:
 | moves a change on the board | The stage is set; moving it to In progress wakes the agent that has it |
 | gives a change to an agent | That agent is briefed to read the change and work through its tasks |
 | ticks a task | As `team spec task` |
+| adds a rule for an agent or a group | It reaches each agent with its next message; you are told |
+| sets the policy, approves or refuses a request | An approved request is carried out at once; you are told either way |
 | accepts, skips or sends back a graph task | As `team dag done / skip / retry`; a task sent back is briefed to its agent again at once, with the owner's note |
 | starts a task, or the autopilot | The task's agent is briefed |
 
@@ -344,7 +406,9 @@ with you and the owner's word.
   `spec_stage`, `spec_assign`, `spec_validate`, `spec_archive`,
   `dag_create`, `dag_add_node`, `dag_update_node`, `dag_link`, `dag_show`,
   `dag_start`, `dag_pause`, `artifact_add`, `artifact_list`,
-  `artifact_show`, and `team_guide` (this guide). Pass `project` when you
+  `artifact_show`, `team_rules`, `team_limits`, `team_policy`,
+  `team_requests`, and `team_guide` (this guide). `team_spawn` takes rules
+  and limits too. Pass `project` when you
   lead more than one. `team_wait` returns after at most 280 seconds; call
   it again.
 - **Agents get it by themselves** on every backend, as the server `team`,
@@ -374,6 +438,9 @@ with you and the owner's word.
 | --- | --- |
 | `TURN n FAILED` | `team log NAME`. Fix the cause (a missing file, a wrong model id, a permission), then `team send NAME "..."`; `team reset NAME` first if the thread is confused |
 | An Antigravity turn "stopped: its permissions do not allow" | It tried something its sandbox forbids. Tell it what to avoid, or `team set NAME --sandbox workspace-write` |
+| `GUARDRAIL` in the inbox: an agent tripped a limit | `team log NAME`. If something changed that should not have, undo it or have it undone; then tighten the rule, the limit or the folder. Do not accept its task until you have looked |
+| "has used its token budget" or "has had its N turns" | Decide whether it has earned more: `team limit NAME --token-budget N` (or `--max-turns N`), then `team send` |
+| "the owner's policy does not allow ..." | It is filed as a request. Wait for the owner's decision in the inbox; do not retry it another way |
 | A graph task `failed` | Read its error (`team dag show NODE`), fix the cause, `team dag retry NODE --note "..."` |
 | A graph task `blocked` | The agent says why in the note. Answer it, change the task, or give it to another agent (`team dag set NODE --agent NAME`), then `retry` |
 | A task marked running whose agent is gone ("Agent gone" on the graph) | Its turn died. `team dag retry NODE` briefs it again |
@@ -393,7 +460,10 @@ with you and the owner's word.
   the check yourself, or have a read-only reviewer agent run it and read
   its evidence.
 - Spending, production access, pushes and `danger-full-access` are the
-  owner's decisions; ask first.
+  owner's decisions; ask first. Where the owner has set a policy, the tool
+  asks for you: let the request run its course.
+- Give an agent the narrowest folder, permissions and budget that let it
+  do its job. Put what must not happen in a limit, not only in the brief.
 - Never put secrets in a brief, an answer, a note, an artifact or the
   rules file.
 - Keep the board and the graph true: they are what the owner watches.

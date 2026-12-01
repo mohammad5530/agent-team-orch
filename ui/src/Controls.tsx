@@ -269,3 +269,27 @@ export const WokeBadge = ({ text }: { text: string }) => {
   const m = text.match(/Woke: (.*)$/m);
   return m ? <Badge size="sm" tone="info" dot>woke {m[1]}</Badge> : null;
 };
+
+/** Add a rule for one agent, or for its whole group. It reaches each agent with its next message. */
+export function RuleBox({ project, agent, group }: { project: string; agent: string; group?: string }) {
+  const [text, setText] = useState("");
+  const [forGroup, setForGroup] = useState(false);
+  const { run, busy, said } = useAct(project);
+  return (
+    <div className="flex flex-col gap-2">
+      <Textarea autosize minRows={2} maxRows={6} value={text} onChange={(e) => setText(e.target.value)} placeholder={'A rule, for example: "Do not add dependencies without asking."'} aria-label="New rule" />
+      <div className="flex flex-wrap items-center gap-3">
+        <Button size="sm" loading={busy === "rule_add"} disabled={!text.trim()} onClick={async () => (await run("rule_add", forGroup && group ? { group, text } : { agent, text })) && setText("")}>
+          Add the rule
+        </Button>
+        {group && (
+          <label className="flex items-center gap-1.5 text-[12.5px]">
+            <input type="checkbox" checked={forGroup} onChange={(e) => setForGroup(e.target.checked)} className="size-3.5 accent-[color:var(--kn-accent,var(--primary))]" />
+            for the whole group “{group}”
+          </label>
+        )}
+        <Said said={said} />
+      </div>
+    </div>
+  );
+}

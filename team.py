@@ -22,6 +22,10 @@ Lead commands
                                                takes --context, --context-from and --image too
   team model NAME MODEL [--effort E]           switch an agent's model; it keeps its thread
   team answer NAME QID (--file F | TEXT | -)   answer a question the agent asked
+  team rules NAME|--group G [--add TEXT | --file F | --clear]   rules for one agent or one group
+  team limit NAME [--allow-path P] [--deny-path P] [--deny-command C] [--token-budget N]
+                  [--max-turns N] [--on-breach flag|stop] [--clear]   what the tool holds it to
+  team policy | team requests                  the owner's ceiling, and what waits for the owner
   team broadcast [--group G] (TEXT | --file F) the same message to every agent, or to one group
   team list [--group G]                        every agent and its state
   team status                                  one screen: agents, questions, specs, work graphs, tokens
@@ -608,7 +612,7 @@ def preamble(a):
     name = a["name"]
     proj = project_info()
     memory = read_text(agent_dir(name) / "memory.md").strip()
-    rules = read_text(rules_path()).strip()
+    rules = rules_text(a)
     shim = TOOL_DIR / ("team.cmd" if os.name == "nt" else "team")
     mates = "\n".join(f"  {m['name']:<18} {m.get('role') or ''}" for m in all_agents() if m["name"] != name) \
         or "  (none yet)"
@@ -819,6 +823,15 @@ def claude_cmd(a, last_path):
         cmd += ["--permission-mode", "acceptEdits", "--allowedTools", "Bash" + tools]
     else:
         cmd += ["--permission-mode", "bypassPermissions"]
+    lim = a.get("limits") or {}
+    block = [f"Bash({c}:*)" for c in lim.get("deny_commands") or []]
+    for d in lim.get("deny_paths") or []:
+        q = _limit_path(a, d)
+        if _inside(q, a["cwd"]):
+            rel = Path(os.path.relpath(q, a["cwd"])).as_posix()
+            block += [f"{t}({rel + '/**' if q.is_dir() else rel})" for t in ("Edit", "Write", "MultiEdit")]
+    if block:
+        cmd += ["--disallowedTools", ",".join(block)]
     if a.get("thread_id"):
         cmd += ["--resume", a["thread_id"]]
     return cmd
@@ -871,6 +884,10 @@ def antigravity_cmd(a):
             allow.append("read_url(*)")
     else:
         cmd.append("--dangerously-skip-permissions")
+    lim = a.get("limits") or {}
+    deny += [f"write_file({_limit_path(a, d)})" for d in lim.get("deny_paths") or []]
+    for c in lim.get("deny_commands") or []:
+        deny += [f"command({c})", "command(regex:(?is)^(.*[;&|]\\s*)?" + re.escape(c) + "(\\s.*)?$)"]
     settings = adir / "antigravity-settings.json"
     atomic_write(settings, json.dumps({"permissions": {"allow": allow, "deny": deny}, "showThinking": True}, indent=2))
     cmd += ["--settings", str(settings)]
@@ -1020,6 +1037,14 @@ def run_turn(name, files, msgs):
     base = tdir / f"{n:04d}"
     fresh = not a.get("thread_id")
     body = message_block(msgs, questions(name), backend)
+    sig = rules_sig(a)
+    told = a.get("rules_seen")      # a thread from before rules were tracked: tell it if it has any of its own
+    if not told and (a.get("limits") or read_text(agent_rules_path(name)).strip()
+                     or (NAME_RE.match(a.get("group") or "") and read_text(group_rules_path(a["group"])).strip())):
+        told = "never"
+    if not fresh and told and told != sig:
+        body = ("## Your rules changed\n\nThese replace the rules and limits you were given earlier in this thread. "
+                "Keep to them from now on.\n\n" + rules_text(a) + "\n\n---\n\n" + body)
     prompt = (preamble(a) + "\n" if fresh else "") + body
     atomic_write(base.with_suffix(".prompt.md"), prompt)
     last_path = base.with_suffix(".last.md")
@@ -1054,6 +1079,11 @@ def run_turn(name, files, msgs):
     atomic_write(adir / "gitconfig", gitcfg)
     env["GIT_CONFIG_GLOBAL"] = str(adir / "gitconfig")
     st = dict(status="ok", error="", usage={}, last="", thread_id=a.get("thread_id"))
+    lim, breaches = a.get("limits") or {}, []
+    try:
+        dirty_before = dirty_files(a["cwd"])     # what was already changed, so the turn is not blamed for it
+    except Exception:
+        dirty_before = None
     seen_marks = set()
     turn_over = threading.Event()
 
@@ -1071,6 +1101,12 @@ def run_turn(name, files, msgs):
             if spent >= budget:
                 raise RuntimeError(f"the project's token budget is used up ({spent:,} of {budget:,} tokens). "
                                    f"Raise it with: team project set {PROJECT} --token-budget N")
+        mine = sum((a.get("usage") or {}).get(k, 0) for k in ("input_tokens", "output_tokens"))
+        if lim.get("token_budget") and mine >= int(lim["token_budget"]):
+            raise RuntimeError(f"{name} has used its token budget ({mine:,} of {int(lim['token_budget']):,} tokens). "
+                               f"Raise it with: team limit {name} --token-budget N")
+        if lim.get("max_turns") and a.get("turns", 0) >= int(lim["max_turns"]):
+            raise RuntimeError(f"{name} has had its {int(lim['max_turns'])} turns. Raise it with: team limit {name} --max-turns N")
         payload = prompt
         if backend == "codex":
             cmd = codex_cmd(a, last_path, images)
@@ -1108,6 +1144,13 @@ def run_turn(name, files, msgs):
                     evf.flush()
                     if "@@TEAM:" in line:
                         take_markers(name, line, seen_marks)
+                    for c in event_commands(backend, ev) if lim.get("deny_commands") else ():
+                        why = command_breach(a, c)
+                        if why:
+                            breaches.append(dict(kind="command", what=c[:400], why=why))
+                            if lim.get("on_breach") == "stop" and st["status"] == "ok":
+                                st["status"], st["error"] = "failed", f"The turn was stopped: {why}. It ran: {c[:300]}"
+                                kill_tree(proc.pid)
                     before = st["thread_id"]
                     scan_event(backend, ev, st)
                     if st["thread_id"] != before:
@@ -1136,10 +1179,27 @@ def run_turn(name, files, msgs):
     if last_msg and not last_path.exists():
         atomic_write(last_path, last_msg)
 
+    changed = []
+    try:                            # what the turn really changed on disk, whatever its report says
+        changed = changed_files(a["cwd"], started, dirty_before)
+        breaches += turn_breaches(a, changed)
+    except Exception as e:
+        print(f"scope check of {name}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+
+    def short(x):
+        return os.path.relpath(x, a["cwd"]) if _inside(x, a["cwd"]) else x
+    for b in breaches:
+        if b["kind"] == "path":
+            b["what"] = short(b["what"])
+
     a = load_agent(name)            # the thread id was saved during the turn
     a["turns"] = n
     a["last_status"] = status
     a["last_activity"] = time.time()
+    a["rules_seen"] = sig
+    a["last_breaches"] = breaches[:30]
+    if breaches:
+        a["breaches"] = a.get("breaches", 0) + len(breaches)
     tot = a.setdefault("usage", {})
     for k, v in st["usage"].items():
         if isinstance(v, (int, float)):
@@ -1152,16 +1212,21 @@ def run_turn(name, files, msgs):
             os.replace(f, done / f"{n:04d}-{f.name}")
         except OSError:
             pass
-    meta.update(ended=time.time(), status=status, usage=st["usage"], error=st["error"])
+    meta.update(ended=time.time(), status=status, usage=st["usage"], error=st["error"],
+                changed=[short(x) for x in changed][:300], breaches=breaches[:30])
     atomic_write(base.with_suffix(".meta.json"), json.dumps(meta, indent=2))
     emit(name, "turn_done" if status == "ok" else "turn_" + status, turn=n,
          seconds=int(time.time() - started), usage=st["usage"], text=last_msg, error=st["error"],
          open_questions=sorted(open_questions(name)))
+    if breaches:
+        emit(name, "guard", turn=n, breaches=breaches[:30],
+             text=f"{name} tripped {len(breaches)} of its limits in turn {n} (done, or tried and blocked): "
+             + "; ".join(f"{b['what']} ({b['why']})" for b in breaches[:6]))
     for m in msgs:                  # a brief that was a task of a work graph: record how it ended
         nd = m.get("node") or {}
         if nd.get("graph") and nd.get("id"):
             try:
-                dag_turn_done(nd["graph"], nd["id"], name, status, last_msg, n, st["error"])
+                dag_turn_done(nd["graph"], nd["id"], name, status, last_msg, n, st["error"], breaches)
             except Exception as e:
                 print(f"work graph {nd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
     return status
@@ -1243,7 +1308,7 @@ def make_worktree(name, branch=None):
 
 def create_agent(name, text, backend="codex", role="", cwd=None, model=None, effort=None,
                  sandbox="workspace-write", network=False, add_dirs=(), mcp=(), group="", worktree=None,
-                 turn_timeout=None, context=None, images=None, node=None, artifacts=None):
+                 turn_timeout=None, context=None, images=None, node=None, artifacts=None, rules=None, limits=None):
     """Register an agent and give it its first brief. Dies with a message if it cannot."""
     if not NAME_RE.match(name or ""):
         die("agent names are lowercase letters, digits and dashes (max 31)")
@@ -1263,6 +1328,13 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
             f"(change with: team project set {PROJECT} --backends ...)")
     if cwd and not Path(cwd).resolve().is_dir():
         die(f"working directory does not exist: {Path(cwd).resolve()}")
+    why = policy_refusal(sandbox, network, model or (proj.get("default_models") or {}).get(backend), new_agent=True)
+    if why:
+        refuse_or_ask(why, f"{actor()} wants to start the agent {name} ({backend}, {sandbox}{', with network' if network else ''})",
+                      dict(do="spawn", name=name, text=text, context=context, images=images, artifacts=artifacts, node=node,
+                           options=dict(backend=backend, role=role, cwd=str(cwd) if cwd else None, model=model, effort=effort,
+                                        sandbox=sandbox, network=bool(network), add_dirs=list(add_dirs or []), mcp=list(mcp or []),
+                                        group=group, worktree=worktree, turn_timeout=turn_timeout, rules=rules, limits=limits)))
     if worktree is not None:
         cwd = make_worktree(name, worktree or None)
     cwd = Path(cwd or proj["root"]).resolve()
@@ -1279,7 +1351,11 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
         a["worktree"] = str(cwd)
     if turn_timeout:
         a["turn_timeout"] = turn_timeout
+    if limits:
+        a["limits"] = limits
     save_agent(a)
+    if rules and rules.strip():
+        atomic_write(agent_rules_path(name), rules.strip() + "\n")
     (adir / "memory.md").touch()
     enqueue(name, text, context=context, images=images, node=node, artifacts=artifacts)
     start_runner(name)
@@ -1290,10 +1366,15 @@ def cmd_spawn(args):
     text = text_arg(args)
     context, images = gather_context(args), gather_images(args)
     arts = gather_artifacts(getattr(args, "artifact", None))
+    g = lambda k: getattr(args, k, None)
+    rules = "\n".join(([Path(g("rules")).read_text(encoding="utf-8-sig").strip()] if g("rules") else [])
+                      + [f"- {r}" for r in g("rule") or []])
+    limits = set_limits({}, add=dict(allow_paths=g("allow_path"), deny_paths=g("deny_path"), deny_commands=g("deny_command")),
+                        token_budget=g("token_budget"), max_turns=g("max_turns"), on_breach=g("on_breach")).get("limits")
     a = create_agent(args.name, text, backend=args.backend, role=args.role, cwd=args.cwd, model=args.model,
                      effort=args.effort, sandbox=args.sandbox, network=args.network, add_dirs=args.add_dir,
                      mcp=args.mcp, group=args.group, worktree=args.worktree, turn_timeout=args.turn_timeout,
-                     context=context, images=images, artifacts=arts)
+                     context=context, images=images, artifacts=arts, rules=rules, limits=limits)
     extra = (f", {len(context)} context item(s)" if context else "") + (f", {len(images)} image(s)" if images else "") \
         + (f", artifact(s) {', '.join(arts)}" if arts else "")
     print(f"spawned {a['name']} ({a['backend']}, {a['sandbox']}, cwd {a['cwd']}{extra}). Follow with: team wait")
@@ -1374,6 +1455,12 @@ def print_event(ev):
         print(f"{head} · note\n{indent(ev['text'])}")
     elif k == "tell":
         print(f"{head} -> {ev.get('to')} · message between agents\n{indent(ev.get('text', ''))}")
+    elif k == "guard":
+        print(f"{head} · GUARDRAIL" + (f" · turn {ev['turn']}" if ev.get("turn") else "") + f"\n{indent(ev.get('text', ''))}")
+        for b in ev.get("breaches") or []:
+            print(f"    - {b.get('kind')}: {b.get('what')}  ({b.get('why')})")
+    elif k == "request":
+        print(f"{head} · REQUEST {ev.get('id')} {ev.get('status')}\n{indent(ev.get('text', ''))}")
     elif k == "owner_note":
         print(f"{head} · NOTE FROM THE OWNER (sent from the dashboard)\n{indent(ev.get('text', ''))}")
     elif k == "owner_did":
@@ -1818,6 +1905,13 @@ def cmd_reset(args):
 def cmd_set(args):
     """Change how an agent runs. It keeps its thread; the change applies from its next turn."""
     a = load_agent(args.name)
+    want = {k: getattr(args, k) for k in ("model", "sandbox") if getattr(args, k, None) is not None}
+    if getattr(args, "network", None) == "on":
+        want["network"] = True
+    why = policy_refusal(want.get("sandbox"), want.get("network"), want.get("model")) if want else None
+    if why:
+        refuse_or_ask(why, f"{actor()} wants to change {args.name}: " + ", ".join(f"{k} {v}" for k, v in want.items()),
+                      dict(do="set", name=args.name, changes=want))
     was = (model_label(a), a.get("effort"))
     for k in ("model", "effort", "sandbox", "role", "group", "turn_timeout"):
         v = getattr(args, k, None)
@@ -2781,7 +2875,7 @@ def dag_advance(gid, only=None):
     return todo
 
 
-def dag_turn_done(gid, nid, agent, status, report, turn, error=""):
+def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None):
     """The turn that worked on a task ended: record it, and start what that unblocks."""
     res = {}
 
@@ -2796,8 +2890,9 @@ def dag_turn_done(gid, nid, agent, status, report, turn, error=""):
             return
         n["ended"] = time.time()
         if status == "ok":
-            n["status"] = "done" if g.get("auto_accept") else "review"
-            note = "turn finished" + ("" if g.get("auto_accept") else "; waiting for the lead's check")
+            n["status"] = "done" if g.get("auto_accept") and not breaches else "review"
+            note = "turn finished" + ("" if n["status"] == "done" else "; waiting for the lead's check") \
+                + (f"; it tripped {len(breaches)} of its limits, so it needs a look" if breaches else "")
         elif status != "stopped" and n.get("attempts", 1) <= int(n.get("retries") or 0):
             n["status"], note = "pending", f"turn {status}; retrying ({n.get('attempts', 1)} of {n.get('retries')} retries used)"
         else:
@@ -3045,6 +3140,394 @@ def cmd_status(args):
     budget = int(p.get("token_budget") or 0)
     print(f"Tokens: {fmt_usage(tot)}" + (f" · ${tot['cost_usd']:.2f}" if tot.get("cost_usd") else "")
           + (f" · budget {budget:,}" if budget else ""))
+
+
+# -------------------------------------------------------------- guardrails
+# Three layers. Rules are words: the project's, a group's, one agent's; an agent is given all
+# three, and given them again when they change. Limits are checked by the tool: where an agent
+# may write, what it may not run, how many tokens and turns it gets; each backend enforces what
+# it can, and every turn is checked afterwards against what really changed on disk. Policy is
+# the owner's: how far the lead may go without asking; anything beyond becomes a request the
+# owner approves or refuses.
+
+SANDBOX_RANK = {s: i for i, s in enumerate(SANDBOXES)}
+LIMIT_LISTS = ("allow_paths", "deny_paths", "deny_commands")
+
+
+def group_rules_path(group):
+    return PROJECTS / PROJECT / "rules" / f"{group}.md"
+
+
+def agent_rules_path(name):
+    return agent_dir(name) / "rules.md"
+
+
+def limits_text(a):
+    """An agent's limits in words, for its prompt."""
+    lim = a.get("limits") or {}
+    out = []
+    if lim.get("allow_paths"):
+        out.append("- You may create, change or delete files only under: " + ", ".join(f"`{p}`" for p in lim["allow_paths"]))
+    if lim.get("deny_paths"):
+        out.append("- Never create, change or delete: " + ", ".join(f"`{p}`" for p in lim["deny_paths"]))
+    if lim.get("deny_commands"):
+        out.append("- Never run: " + ", ".join(f"`{c}`" for c in lim["deny_commands"]))
+    if lim.get("token_budget"):
+        out.append(f"- You have a budget of {int(lim['token_budget']):,} tokens in total. Spend it on the task, not on exploring.")
+    if lim.get("max_turns"):
+        out.append(f"- You get at most {int(lim['max_turns'])} turns.")
+    if out:
+        out.append("- After every turn the tool compares what changed on disk and what you ran with these limits. "
+                   "A breach is reported to the lead and the owner"
+                   + (", and a forbidden command ends your turn on the spot." if lim.get("on_breach") == "stop" else "."))
+        out.append("- If a limit stops you from doing the task, do not work around it: say so and ask the lead.")
+    return "\n".join(out)
+
+
+def rules_text(a):
+    """Everything an agent is told to keep to: the project's rules, its group's, its own, its limits."""
+    parts = [read_text(rules_path()).strip()]
+    grp = a.get("group") or ""
+    extra = read_text(group_rules_path(grp)).strip() if NAME_RE.match(grp) else ""
+    if extra:
+        parts.append(f"## Rules for the group \"{grp}\"\n\n{extra}")
+    own = read_text(agent_rules_path(a["name"])).strip()
+    if own:
+        parts.append(f"## Rules for you alone\n\n{own}")
+    lim = limits_text(a)
+    if lim:
+        parts.append(f"## Your limits\n\n{lim}")
+    return "\n\n".join(p for p in parts if p)
+
+
+def rules_sig(a):
+    import hashlib
+    return hashlib.sha1(rules_text(a).encode("utf-8")).hexdigest()[:16]
+
+
+def _limit_path(a, p):
+    p = Path(p)
+    try:
+        return (p if p.is_absolute() else Path(a["cwd"]) / p).resolve()
+    except OSError:
+        return Path(a["cwd"]) / p
+
+
+def path_breach(a, path):
+    """Why an agent must not have changed this file, or None."""
+    lim = a.get("limits") or {}
+    for d in lim.get("deny_paths") or []:
+        if _inside(path, _limit_path(a, d)):
+            return f"it must not change {d}"
+    allow = lim.get("allow_paths") or []
+    if allow and not any(_inside(path, _limit_path(a, p)) for p in allow):
+        return "it may only change " + ", ".join(allow)
+    return None
+
+
+def command_breach(a, command):
+    """Why an agent must not have run this command, or None."""
+    c = " ".join(str(command).split()).lower()
+    for d in (a.get("limits") or {}).get("deny_commands") or []:
+        want = " ".join(d.split()).lower()
+        if want and re.search(r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])", c):
+            return f"it must not run `{d}`"
+    return None
+
+
+def event_commands(backend, ev):
+    """The shell commands one raw event of a turn starts."""
+    if backend == "codex":
+        it = ev.get("item") or {}
+        return [it.get("command") or ""] if ev.get("type") == "item.started" and it.get("type") == "command_execution" else []
+    if backend == "antigravity":
+        su = ev.get("step_update") or {}
+        if su.get("step_type") == "tool" and su.get("state") == "ACTIVE" and su.get("tool_name") == "run_command":
+            return [((su.get("tool_info") or {}).get("parameters") or {}).get("CommandLine") or ""]
+        return []
+    if ev.get("type") == "assistant":
+        return [(b.get("input") or {}).get("command") or "" for b in (ev.get("message") or {}).get("content") or []
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash"]
+    return []
+
+
+def _git(cwd, *argv):
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True, timeout=40, creationflags=NO_WINDOW)
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def dirty_files(cwd):
+    """{absolute path: status} of what git sees as changed or new in a folder's repository, or None outside one."""
+    top = _git(cwd, "rev-parse", "--show-toplevel")
+    raw = _git(cwd, "status", "--porcelain", "-z", "-uall") if top else None
+    if raw is None:
+        return None
+    out, bits, i = {}, raw.split("\0"), 0
+    while i < len(bits):
+        e = bits[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        code, rel = e[:2], e[3:]
+        if code[0] in "RC":          # a rename or copy: the next field is the old name
+            if i < len(bits) and "D" not in code:
+                out[str((Path(top.strip()) / bits[i]).resolve())] = "D "
+            i += 1
+        out[str((Path(top.strip()) / rel).resolve())] = code
+    return out
+
+
+def changed_files(cwd, since, before):
+    """Files in an agent's folder that a turn changed: in a git repository, what became dirty or was
+    touched since the turn began; elsewhere, files written since then."""
+    now = dirty_files(cwd)
+    out = []
+    if now is not None:
+        for p, code in now.items():
+            if "D" in code:
+                if "D" not in (before or {}).get(p, ""):
+                    out.append(p)
+                continue
+            try:
+                if os.stat(p).st_mtime >= since - 1 or p not in (before or {}):
+                    out.append(p)
+            except OSError:
+                pass
+        for p in before or {}:       # a new file that was never committed leaves no trace when it is deleted
+            if p not in now and not os.path.exists(p):
+                out.append(p)
+        return sorted(out)
+    seen = 0
+    for root, dirs, files in os.walk(cwd):
+        dirs[:] = [d for d in dirs if d not in ART_SKIP and d != ".venv"]
+        for f in files:
+            seen += 1
+            if seen > 30000:
+                return sorted(out)
+            p = os.path.join(root, f)
+            try:
+                if os.stat(p).st_mtime >= since - 1:
+                    out.append(str(Path(p).resolve()))
+            except OSError:
+                pass
+    return sorted(out)
+
+
+def turn_breaches(a, changed):
+    """The limits a turn broke by what it changed on disk."""
+    own = agent_dir(a["name"])
+    out = []
+    for p in changed:
+        if _inside(p, own):
+            continue
+        why = path_breach(a, p)
+        if why:
+            out.append(dict(kind="path", what=p, why=why))
+    return out
+
+
+def policy():
+    """How far the lead may go without asking the owner. Empty: no ceiling."""
+    return read_json(PROJECTS / PROJECT / "policy.json", {}) or {}
+
+
+def policy_refusal(sandbox=None, network=False, model=None, new_agent=False):
+    """What the owner's policy does not allow in this, or None. The owner is not bound by it."""
+    if ACTING == "owner":
+        return None
+    p = policy()
+    cap = p.get("max_sandbox")
+    if sandbox and cap in SANDBOX_RANK and SANDBOX_RANK.get(sandbox, 0) > SANDBOX_RANK[cap]:
+        return f"the permissions `{sandbox}` (the owner allows up to `{cap}`)"
+    if network and p.get("network") is False:
+        return "network access"
+    if model and p.get("models"):
+        import fnmatch
+        if not any(fnmatch.fnmatch(model, m) for m in p["models"]):
+            return f"the model `{model}` (the owner allows: {', '.join(p['models'])})"
+    if new_agent and p.get("max_agents") and len(all_agents()) >= int(p["max_agents"]):
+        return f"more than {p['max_agents']} agents"
+    return None
+
+
+def requests_dir():
+    return PROJECTS / PROJECT / "requests"
+
+
+def all_requests():
+    d = requests_dir()
+    out = [read_json(f) for f in d.glob("R*.json")] if d.is_dir() else []
+    return sorted((r for r in out if r), key=lambda r: r.get("ts") or 0)
+
+
+def file_request(why, summary, action):
+    """Something the lead asked for that the policy does not allow: kept for the owner to decide."""
+    d = requests_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with locked(d / "index"):
+        rid = f"R{len(list(d.glob('R*.json'))) + 1}"
+        req = dict(id=rid, why=why, summary=summary, action=action, by=actor(), ts=time.time(), status="pending")
+        atomic_write(d / f"{rid}.json", json.dumps(req, indent=2))
+    emit_owner("request", id=rid, status="pending", text=f"{summary}. The policy does not allow {why}.")
+    return rid
+
+
+def refuse_or_ask(why, summary, action):
+    rid = file_request(why, summary, action)
+    die(f"the owner's policy does not allow {why}. It is filed as request {rid}: the owner can approve or refuse it "
+        f"on the dashboard, and you are told which. Do not work around it.")
+
+
+def decide_request(rid, approve, note=""):
+    """The owner's decision on a request. Approved: what was asked for is carried out now."""
+    global ACTING
+    path = requests_dir() / f"{(rid or '').upper()}.json"
+    req = read_json(path)
+    if not req:
+        die(f"no request {rid!r} (see: team requests)")
+    if req.get("status") != "pending":
+        die(f"{req['id']} was already {req['status']}")
+    done = ""
+    if approve:
+        act, was = req.get("action") or {}, ACTING
+        ACTING = "owner"             # the owner's word: the policy does not bind it
+        try:
+            if act.get("do") == "spawn":
+                create_agent(act["name"], act["text"], context=act.get("context"), images=act.get("images"),
+                             artifacts=act.get("artifacts"), node=act.get("node"), **(act.get("options") or {}))
+                done = f"{act['name']} is started"
+            elif act.get("do") == "set":
+                a = load_agent(act["name"])
+                a.update(act.get("changes") or {})
+                save_agent(a)
+                done = f"{act['name']} is changed: " + ", ".join(f"{k} {v}" for k, v in (act.get("changes") or {}).items())
+        finally:
+            ACTING = was
+    req.update(status="approved" if approve else "refused", decided=time.time(), note=note or "", done=done)
+    atomic_write(path, json.dumps(req, indent=2))
+    emit_owner("request", id=req["id"], status=req["status"],
+               text=f"The owner {req['status']} {req['id']} ({req['summary']})" + (f": {note}" if note else "")
+               + (f". {done}." if done else ""))
+    return req
+
+
+def set_limits(a, add=None, clear=False, **values):
+    """Change an agent's limits in place. Lists are added to; numbers and on_breach are replaced."""
+    lim = {} if clear else dict(a.get("limits") or {})
+    for k in LIMIT_LISTS:
+        new = [str(x).strip() for x in (add or {}).get(k) or [] if str(x).strip()]
+        if new:
+            lim[k] = list(dict.fromkeys(list(lim.get(k) or []) + new))
+    for k in ("token_budget", "max_turns"):
+        if values.get(k) is not None:
+            if int(values[k]) > 0:
+                lim[k] = int(values[k])
+            else:
+                lim.pop(k, None)
+    if values.get("on_breach") in ("flag", "stop"):
+        lim["on_breach"] = values["on_breach"]
+    a["limits"] = {k: v for k, v in lim.items() if v}
+    if not a["limits"]:
+        a.pop("limits")
+    return a
+
+
+def add_rule(name=None, group=None, text="", replace=False):
+    """Add a line to (or replace) an agent's or a group's rules. Returns the file."""
+    if group:
+        if not NAME_RE.match(group):
+            die("group names are lowercase letters, digits and dashes")
+        path = group_rules_path(group)
+    else:
+        load_agent(name)
+        path = agent_rules_path(name)
+    old = "" if replace else read_text(path).rstrip()
+    text = text.strip()
+    line = text if replace or "\n" in text or text.startswith(("-", "#")) else f"- {text}"
+    atomic_write(path, (old + "\n" if old else "") + line + "\n")
+    return path
+
+
+def cmd_rules(args):
+    """Show or change the rules of one agent or one group. The project's own are in RULES.md."""
+    who = args.name
+    if not who and not args.group:
+        die("usage: team rules NAME | --group G  [--add TEXT | --file F | --clear]   (project rules: team project rules)")
+    text = None
+    if args.file:
+        text = Path(args.file).read_text(encoding="utf-8-sig")
+    elif args.add:
+        text = args.add
+    if args.clear:
+        path = group_rules_path(args.group) if args.group else agent_rules_path(who)
+        path.unlink(missing_ok=True)
+        print(f"cleared: {path}")
+    elif text is not None:
+        path = add_rule(who, args.group, text, replace=bool(args.file))
+        tell_lead("guard", text=f"{actor()} changed the rules of " + (f"the group {args.group}" if args.group else who) + f": {text.strip()[:300]}")
+        print(f"saved: {path}\nEach agent it concerns is given the new rules with its next message.")
+    if args.group:
+        print(f"# Rules for the group {args.group}\n\n" + (read_text(group_rules_path(args.group)).strip() or "(none)"))
+    else:
+        print(rules_text(load_agent(who)))
+
+
+def cmd_limit(args):
+    """Show or change what the tool holds one agent to."""
+    a = load_agent(args.name)
+    change = args.clear or any(getattr(args, k) for k in ("allow_path", "deny_path", "deny_command", "on_breach")) \
+        or args.token_budget is not None or args.max_turns is not None
+    if change:
+        set_limits(a, add=dict(allow_paths=args.allow_path, deny_paths=args.deny_path, deny_commands=args.deny_command),
+                   clear=args.clear, token_budget=args.token_budget, max_turns=args.max_turns, on_breach=args.on_breach)
+        save_agent(a)
+        tell_lead("guard", text=f"{actor()} changed the limits of {args.name}")
+    print(json.dumps(a.get("limits") or {}, indent=2))
+    if change:
+        print("The agent is told with its next message. Paths and commands are enforced by its CLI where it can "
+              "(Antigravity and Claude Code); on every backend each turn is checked afterwards.")
+
+
+def cmd_policy(args):
+    """The owner's ceiling on what the lead may grant. Only the owner changes it."""
+    p = policy()
+    change = any(v is not None for v in (args.max_sandbox, args.network, args.max_agents, args.models))
+    if change:
+        if not args.owner or os.environ.get("TEAM_AGENT"):
+            die("the policy is the owner's. The owner sets it on the dashboard, or tells you the exact values and "
+                "you pass them with --owner. Never change it on your own.")
+        if args.max_sandbox:
+            p["max_sandbox"] = args.max_sandbox
+        if args.network:
+            p["network"] = args.network == "on"
+        if args.max_agents is not None:
+            p["max_agents"] = args.max_agents or None
+        if args.models is not None:
+            p["models"] = [m.strip() for m in args.models.split(",") if m.strip()] or None
+        p = {k: v for k, v in p.items() if v is not None}
+        atomic_write(PROJECTS / PROJECT / "policy.json", json.dumps(p, indent=2))
+        emit_owner("owner_did", text="The policy was changed (--owner): " + json.dumps(p))
+    print(json.dumps(p, indent=2) if p else "no policy: the lead may grant any permissions, any model, any number of agents")
+
+
+def cmd_requests(args):
+    """Requests waiting for the owner, and the owner's decisions."""
+    act = args.action
+    if act in ("approve", "deny"):
+        if not args.owner or os.environ.get("TEAM_AGENT"):
+            die("only the owner decides a request: on the dashboard, or by telling you to pass --owner")
+        r = decide_request(args.id, act == "approve", args.note or "")
+        print(f"{r['id']} {r['status']}" + (f": {r['done']}" if r.get("done") else ""))
+        return
+    rs = all_requests()
+    if not rs:
+        print("no requests")
+    for r in rs[-30:]:
+        print(f"{r['id']:<4} {r['status']:<9} {stamp(r['ts'])}  {r['summary']}  (not allowed: {r['why']})"
+              + (f"  [{r['note']}]" if r.get("note") else ""))
 
 
 # --------------------------------------------------------------- artifacts
@@ -3474,6 +3957,32 @@ def owner_act(action, a):
         emit_owner("owner_did", text=f"The owner turned the autopilot of {g} {'on' if a.get('on') else 'off'}")
         woke.extend(briefed(x for x in re.findall(r"autopilot briefed: (.*)", text) for x in x.split(", ")))
         return done(re.sub(r"\nautopilot briefed: .*", "", text))
+    if action == "rule_add":
+        need("text")
+        who = s("group") or agent()
+        add_rule(None if s("group") else who, s("group") or None, s("text"))
+        emit_owner("guard", text=f"The owner added a rule for {'the group ' if s('group') else ''}{who}: {s('text')[:400]}")
+        return done("Saved. It is handed over with the next message each agent gets.")
+    if action == "policy_set":
+        p = policy()
+        if s("max_sandbox") in SANDBOXES:
+            p["max_sandbox"] = s("max_sandbox")
+        if a.get("max_sandbox") == "":
+            p.pop("max_sandbox", None)
+        if "network" in a:
+            p["network"] = bool(a["network"])
+        if "max_agents" in a:
+            p["max_agents"] = int(a["max_agents"] or 0) or None
+        p = {k: v for k, v in p.items() if v is not None}
+        atomic_write(PROJECTS / PROJECT / "policy.json", json.dumps(p, indent=2))
+        emit_owner("owner_did", text="The owner set the policy: " + (", ".join(f"{k} {v}" for k, v in p.items()) or "no ceiling"))
+        return done("The policy is set. What the lead asks for beyond it comes here as a request.")
+    if action in ("request_approve", "request_deny"):
+        need("id")
+        r = decide_request(s("id"), action == "request_approve", s("note"))
+        if r["status"] == "approved" and (r.get("action") or {}).get("do") == "spawn":
+            woke.append(r["action"]["name"])
+        return done(f"{r['id']} {r['status']}" + (f": {r['done']}" if r.get("done") else ""))
     die(f"unknown action {action!r}")
 
 
@@ -3490,7 +3999,9 @@ def _ns(**kw):
                 assign=None, undo=False, requirements=None, peek=False, add_dir=None, mcp=None, context=None,
                 context_from=None, image=None, wait=0, turn=None, all=False, verbose=False)
     base.update({k: None for k in SPAWN_KEYS})
-    base.update(artifact=None, name=None, force=False)
+    base.update(artifact=None, name=None, force=False, rules=None, rule=None, allow_path=None, deny_path=None,
+                deny_command=None, token_budget=None, max_turns=None, on_breach=None, add=None, clear=False,
+                max_sandbox=None, max_agents=None, models=None, owner=False, id=None)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -3519,6 +4030,14 @@ def mcp_tools():
         artifacts=A("Artifacts its agent gets with the brief: ids, or paths."), **run_as), "required": ["id", "title"]}
     g = lambda a: a.get("graph") or "main"
     spawn_of = lambda a: {k: a.get(k) for k in SPAWN_KEYS}
+    limit_props = dict(
+        allow_paths=A("It may change files only under these paths (relative to its folder, or absolute)."),
+        deny_paths=A("Files or folders it must not change."),
+        deny_commands=A('Commands it must not run, such as "git push".'),
+        token_budget=I("Tokens it may use in total (0: no limit)."), max_turns=I("Turns it may have in total (0: no limit)."),
+        on_breach=S("A forbidden command is reported (flag, the default) or ends the turn (stop).", enum=["flag", "stop"]))
+    limits_of = lambda a: dict(allow_path=a.get("allow_paths"), deny_path=a.get("deny_paths"), deny_command=a.get("deny_commands"),
+                               token_budget=a.get("token_budget"), max_turns=a.get("max_turns"), on_breach=a.get("on_breach"))
 
     def T(name, who, desc, props, required, call):
         return dict(name=name, who=who, description=desc, properties=props, required=required, call=call)
@@ -3628,10 +4147,25 @@ def mcp_tools():
           dict(name=S("Agent name: lowercase letters, digits, dashes."), brief=S("The brief: goal, files to start from, "
                "what is out of scope, what done looks like, when to ask."), network=B("Allow network."),
                worktree=B("Give it its own git worktree of the project."),
-               artifacts=A("Artifacts to hand over with the brief: ids, or paths of files or folders."), **run_as), ["name", "brief"],
-          lambda a: (cmd_spawn, _ns(name=a["name"], raw=a["brief"], artifact=a.get("artifacts"), **dict(
+               artifacts=A("Artifacts to hand over with the brief: ids, or paths of files or folders."),
+               rules=A("Rules for this agent alone, one per item."), **limit_props, **run_as), ["name", "brief"],
+          lambda a: (cmd_spawn, _ns(name=a["name"], raw=a["brief"], artifact=a.get("artifacts"), rule=a.get("rules"),
+                                    **limits_of(a), **dict(
               spawn_of(a), backend=a.get("backend") or "codex", sandbox=a.get("sandbox") or "workspace-write",
               worktree="" if a.get("worktree") else None)))),
+        T("team_rules", "lead", "Show the rules one agent works under, or add a rule for one agent or for a group. A changed "
+          "rule is handed to each agent it concerns with its next message.",
+          dict(name=S("Agent name."), group=S("Or a group name."), add=S("A rule to add."), clear=B("Remove its own rules.")), [],
+          lambda a: (cmd_rules, _ns(name=a.get("name"), group=a.get("group"), add=a.get("add"), clear=bool(a.get("clear"))))),
+        T("team_limits", "lead", "Show or change what the tool holds an agent to: where it may write, what it must not run, "
+          "its token budget and its number of turns. Each turn is checked against them, and a breach is reported.",
+          dict(name=S("Agent name."), clear=B("Drop its limits first."), **limit_props), ["name"],
+          lambda a: (cmd_limit, _ns(name=a["name"], clear=bool(a.get("clear")), **limits_of(a)))),
+        T("team_policy", "lead", "The owner's ceiling on what you may grant (permissions, network, models, number of agents). "
+          "You cannot change it; what you ask for beyond it is filed as a request for the owner.", {}, [],
+          lambda a: (cmd_policy, _ns(network=None))),
+        T("team_requests", "lead", "Requests waiting for the owner's decision, and what the owner decided.", {}, [],
+          lambda a: (cmd_requests, _ns(action="list"))),
         T("team_send", "lead", "Send an agent its next message (queued if a turn is running).",
           dict(name=S("Agent name."), text=S("The message."),
                artifacts=A("Artifacts to hand over with it: ids, or paths of files or folders.")), ["name", "text"],
@@ -3894,6 +4428,9 @@ def api_agent_summary(a):
                 state_label=label, turn_started=t["started"] if t else None, usage=a.get("usage") or {},
                 created=a.get("created"), last_activity=a.get("last_activity"), activity=activity,
                 task=task[:1200], now=now,
+                limits=a.get("limits") or {}, rules_own=read_text(agent_rules_path(name)).strip(),
+                rules_group=read_text(group_rules_path(a["group"])).strip() if NAME_RE.match(a.get("group") or "") else "",
+                breaches=a.get("breaches", 0), last_breaches=a.get("last_breaches") or [],
                 queued=len(pending(name)), thread_id=a.get("thread_id"), add_dirs=a.get("add_dirs") or [],
                 mcp=a.get("mcp") or [], model_changes=a.get("model_changes") or [],
                 open_questions=[dict(qid=q, text=ev["text"], ts=ev["ts"])
@@ -3971,7 +4508,13 @@ def team_sig():
         said = tuple(sorted(os.listdir(own))) + tuple(sorted(os.listdir(own / "read")) if (own / "read").is_dir() else ())
     except OSError:
         said = ()
-    return hash((tuple((a["name"], agent_sig(a["name"])) for a in all_agents()), said))
+    asks = []
+    for f in list(requests_dir().glob("R*.json")) + [PROJECTS / PROJECT / "policy.json"]:
+        try:
+            asks.append((f.name, f.stat().st_mtime_ns))
+        except OSError:
+            pass
+    return hash((tuple((a["name"], agent_sig(a["name"])) for a in all_agents()), said, tuple(sorted(asks))))
 
 
 def api(path, q):
@@ -3992,6 +4535,7 @@ def api(path, q):
     use_project(pid)
     if path == "/api/state":
         return dict(now=time.time(), project=dict(project_info(), rules=read_text(rules_path())), controls=CONTROLS,
+                    policy=policy(), requests=[{k: v for k, v in r.items() if k != "action"} for r in all_requests()[-25:]],
                     agents=[api_agent_summary(a) for a in all_agents()], events=recent_events())
     if path == "/api/agent":
         name = one("name")
@@ -4348,6 +4892,17 @@ def main():
     s.add_argument("--worktree", nargs="?", const="", metavar="BRANCH",
                    help="give the agent its own git worktree of the project (branch team/NAME unless named)")
     s.add_argument("--turn-timeout", type=float, metavar="MIN", help="stop a turn of this agent after this many minutes")
+    s.add_argument("--rules", metavar="FILE", help="rules for this agent alone, on top of the project's and its group's")
+    s.add_argument("--rule", action="append", metavar="TEXT", help="one rule for this agent alone (repeatable)")
+
+    def limit_flags(s):
+        s.add_argument("--allow-path", action="append", metavar="PATH", help="it may change files only here (repeatable)")
+        s.add_argument("--deny-path", action="append", metavar="PATH", help="it must not change this file or folder (repeatable)")
+        s.add_argument("--deny-command", action="append", metavar="CMD", help="it must not run this, e.g. \"git push\" (repeatable)")
+        s.add_argument("--token-budget", type=int, metavar="N", help="tokens it may use in total (0: no limit)")
+        s.add_argument("--max-turns", type=int, metavar="N", help="turns it may have in total (0: no limit)")
+        s.add_argument("--on-breach", choices=("flag", "stop"), help="a forbidden command is reported (flag), or ends the turn (stop)")
+    limit_flags(s)
 
     def handover(s):
         s.add_argument("--context", action="append", metavar="FILE",
@@ -4367,6 +4922,31 @@ def main():
     s.add_argument("--file")
     handover(s)
     s.set_defaults(fn=cmd_send)
+    s = sub.add_parser("rules", help="the rules of one agent or one group: show, --add TEXT, --file F, --clear")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--group")
+    s.add_argument("--add", metavar="TEXT")
+    s.add_argument("--file", help="replace them with this file")
+    s.add_argument("--clear", action="store_true")
+    s.set_defaults(fn=cmd_rules)
+    s = sub.add_parser("limit", help="what the tool holds one agent to: paths, commands, tokens, turns")
+    s.add_argument("name")
+    limit_flags(s)
+    s.add_argument("--clear", action="store_true", help="drop its limits first")
+    s.set_defaults(fn=cmd_limit)
+    s = sub.add_parser("policy", help="the owner's ceiling on what the lead may grant (only the owner changes it)")
+    s.add_argument("--max-sandbox", choices=SANDBOXES)
+    s.add_argument("--network", choices=("on", "off"), help="whether the lead may give agents network access")
+    s.add_argument("--max-agents", type=int)
+    s.add_argument("--models", help="comma-separated patterns of models the lead may use, e.g. \"gpt-6.2-*,haiku\"")
+    s.add_argument("--owner", action="store_true", help="the owner told you to make exactly this change")
+    s.set_defaults(fn=cmd_policy)
+    s = sub.add_parser("requests", help="what waits for the owner's decision; approve ID / deny ID are the owner's")
+    s.add_argument("action", nargs="?", default="list", choices=("list", "approve", "deny"))
+    s.add_argument("id", nargs="?")
+    s.add_argument("--note")
+    s.add_argument("--owner", action="store_true", help="the owner told you to decide this request this way")
+    s.set_defaults(fn=cmd_requests)
     s = sub.add_parser("broadcast", help="the same message to every agent, or to one group")
     s.add_argument("text", nargs="*")
     s.add_argument("--file")

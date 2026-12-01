@@ -15,7 +15,7 @@ import { ThemeToggle } from "@/components/ui/knowns/theme-toggle";
 import { cn } from "@/lib/knowns/utils";
 import { ago, clock, dateTime, k, readRoute, routeOf, span, useNow, usePoll, useStream, viewRoute, type AgentDetail, type AgentState, type AgentSummary, type Backend, type Project, type Route, type TeamEvent, type TeamState, type View } from "./api";
 import { AgentLogo, Chat, backendName, modelLine, type ChatScope } from "./Chat";
-import { AnswerBox, Composer, LeadNote, NewAgent } from "./Controls";
+import { AnswerBox, Composer, LeadNote, NewAgent, RuleBox } from "./Controls";
 import { GraphView } from "./Graph";
 import { Overview } from "./Overview";
 import { Specs } from "./Specs";
@@ -165,6 +165,11 @@ function AgentCard({ a, now, selected, onSelect }: { a: AgentSummary; now: numbe
       <AgentLogo backend={a.backend} size="sm" />
       <span className="min-w-0 flex-1 truncate">{a.name}</span>
       {a.open_questions.length > 0 && a.state !== "waiting" && <Badge size="sm" tone="warning">{a.open_questions.length}</Badge>}
+      {(a.last_breaches?.length ?? 0) > 0 && (
+        <span title={`Tripped ${a.last_breaches!.length} of its limits in its last turn`} className="flex-none rounded-[5px] bg-amber-500/15 px-1 text-[10.5px] font-medium text-amber-800 dark:text-amber-300">
+          !{a.last_breaches!.length}
+        </span>
+      )}
       <StatusIcon a={a} now={now} />
     </button>
   );
@@ -193,8 +198,8 @@ function Rail({ agents, now, selected, onSelect, onExpand }: { agents: AgentSumm
 
 function Feed({ events, onPick }: { events: TeamEvent[]; onPick: (agent: string) => void }) {
   const label = (e: TeamEvent) =>
-    e.kind === "owner_note" ? "note to the lead" : e.kind === "owner_did" ? "on the dashboard" : e.kind === "question" ? `asked ${e.qid}` : e.kind === "note" ? "note" : e.kind === "tell" ? `→ ${e.to}` : e.kind === "turn_done" ? `finished turn ${e.turn}` : e.kind === "turn_failed" ? `turn ${e.turn} failed` : e.kind === "turn_stopped" ? `turn ${e.turn} stopped` : e.kind === "spec" ? `spec ${e.change}` : e.kind === "dag" ? `task ${e.node} ${e.status}` : e.kind;
-  const tone = (e: TeamEvent) => (e.kind === "question" ? "warning" : e.kind === "turn_failed" ? "danger" : e.kind === "turn_done" ? "success" : e.kind === "tell" ? "accent" : e.kind === "dag" && e.status === "failed" ? "danger" : e.kind === "spec" || e.kind === "dag" ? "info" : "neutral");
+    e.kind === "guard" ? "guardrail" : e.kind === "request" ? `request ${e.status ?? ""}` : e.kind === "owner_note" ? "note to the lead" : e.kind === "owner_did" ? "on the dashboard" : e.kind === "question" ? `asked ${e.qid}` : e.kind === "note" ? "note" : e.kind === "tell" ? `→ ${e.to}` : e.kind === "turn_done" ? `finished turn ${e.turn}` : e.kind === "turn_failed" ? `turn ${e.turn} failed` : e.kind === "turn_stopped" ? `turn ${e.turn} stopped` : e.kind === "spec" ? `spec ${e.change}` : e.kind === "dag" ? `task ${e.node} ${e.status}` : e.kind;
+  const tone = (e: TeamEvent) => (e.kind === "question" ? "warning" : e.kind === "turn_failed" ? "danger" : e.kind === "turn_done" ? "success" : e.kind === "tell" ? "accent" : e.kind === "dag" && e.status === "failed" ? "danger" : e.kind === "guard" || e.kind === "request" ? "warning" : e.kind === "spec" || e.kind === "dag" ? "info" : "neutral");
   return (
     <ul className="m-0 flex list-none flex-col gap-1 p-0">
       {events.slice(0, 14).map((e, i) => (
@@ -205,7 +210,7 @@ function Feed({ events, onPick }: { events: TeamEvent[]; onPick: (agent: string)
               <span className="truncate text-muted-foreground">{label(e)}</span>
               <span className="ml-auto flex-none text-muted-foreground tabular-nums">{clock(e.ts)}</span>
             </span>
-            {(e.kind === "question" || e.kind === "note" || e.kind === "tell" || e.kind === "spec" || e.kind === "dag" || e.kind.startsWith("owner_")) && e.text && <span className="mt-0.5 line-clamp-2 block text-foreground/80">{e.text}</span>}
+            {(e.kind === "question" || e.kind === "note" || e.kind === "tell" || e.kind === "spec" || e.kind === "dag" || e.kind === "guard" || e.kind === "request" || e.kind.startsWith("owner_")) && e.text && <span className="mt-0.5 line-clamp-2 block text-foreground/80">{e.text}</span>}
           </button>
         </li>
       ))}
@@ -225,8 +230,10 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 }
 
 /** Everything about how an agent runs, out of the way of the chat. */
-function InfoDialog({ a, project, open, onClose }: { a: AgentSummary; project: string; open: boolean; onClose: () => void }) {
+function InfoDialog({ a, project, open, onClose, controls }: { a: AgentSummary; project: string; open: boolean; onClose: () => void; controls?: boolean }) {
   const u = a.usage ?? {};
+  const lim = a.limits ?? {};
+  const limited = Object.keys(lim).length > 0;
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()} title={`About ${a.name}`} description={a.role || undefined} size="lg">
       <dl className="m-0 pb-3">
@@ -237,6 +244,36 @@ function InfoDialog({ a, project, open, onClose }: { a: AgentSummary; project: s
         {a.group && <Row label="Group">{a.group}</Row>}
         <Row label="Working folder"><span className="font-mono text-[12.5px]">{a.cwd}</span>{a.worktree ? " (its own git worktree)" : ""}</Row>
         {a.turn_timeout ? <Row label="Turn limit">{a.turn_timeout} minutes</Row> : null}
+        <Row label="Limits">
+          {limited ? (
+            <ul className="m-0 flex list-none flex-col gap-1 p-0">
+              {lim.allow_paths?.length ? <li>May change only: <span className="font-mono text-[12.5px]">{lim.allow_paths.join(", ")}</span></li> : null}
+              {lim.deny_paths?.length ? <li>Must not change: <span className="font-mono text-[12.5px]">{lim.deny_paths.join(", ")}</span></li> : null}
+              {lim.deny_commands?.length ? <li>Must not run: <span className="font-mono text-[12.5px]">{lim.deny_commands.join(", ")}</span>{lim.on_breach === "stop" ? " (ends the turn)" : ""}</li> : null}
+              {lim.token_budget ? <li>Token budget: {k(lim.token_budget)} ({k((u.input_tokens ?? 0) + (u.output_tokens ?? 0))} used)</li> : null}
+              {lim.max_turns ? <li>At most {lim.max_turns} turns ({a.turns} had)</li> : null}
+            </ul>
+          ) : (
+            <span className="text-muted-foreground">None beyond its permissions. The lead sets them with: team limit {a.name} …</span>
+          )}
+        </Row>
+        {(a.breaches ?? 0) > 0 && (
+          <Row label="Limits tripped">
+            {a.breaches} so far{a.last_breaches?.length ? `, ${a.last_breaches.length} in its last turn` : ", none in its last turn"}
+          </Row>
+        )}
+        <Row label="Its own rules">
+          <div className="flex flex-col gap-2">
+            {a.rules_own ? <Pre>{a.rules_own}</Pre> : <span className="text-muted-foreground">None of its own. It works under the project's rules{a.rules_group ? " and its group's" : ""}.</span>}
+            {a.rules_group && (
+              <div>
+                <p className="m-0 mb-1 text-[12px] text-muted-foreground">From the group “{a.group}”</p>
+                <Pre>{a.rules_group}</Pre>
+              </div>
+            )}
+            {controls && <RuleBox project={project} agent={a.name} group={a.group || undefined} />}
+          </div>
+        </Row>
         {a.add_dirs && a.add_dirs.length > 0 && <Row label="Extra writable folders"><span className="font-mono text-[12.5px]">{a.add_dirs.join("\n")}</span></Row>}
         {a.mcp && a.mcp.length > 0 && <Row label="MCP servers kept on">{a.mcp.join(", ")}</Row>}
         <Row label="Turns">{a.turns}{a.queued ? ` finished, ${a.queued} message(s) queued` : " finished"}</Row>
@@ -289,6 +326,7 @@ function AgentPane({ project, detail, now, scope }: { project: string; detail: A
             </h2>
             <p className="m-0 truncate font-mono text-[11.5px] text-muted-foreground">{modelLine(a)}</p>
           </div>
+          {(a.last_breaches?.length ?? 0) > 0 && <Badge tone="warning" title={a.last_breaches!.map((b) => `${b.what}: ${b.why}`).join("\n")}>tripped {a.last_breaches!.length} limit{a.last_breaches!.length === 1 ? "" : "s"}</Badge>}
           <Badge tone={TONE[dotOf(a)]} dot className="tabular-nums">{stateWords(a, now)}</Badge>
           <Button size="sm" variant="secondary" onClick={() => setInfo(true)}>Info</Button>
           <CopyLink path={routeOf(project, a.name)} label="Copy link" />
@@ -381,7 +419,7 @@ function AgentPane({ project, detail, now, scope }: { project: string; detail: A
           </div>
         )}
       </div>
-      <InfoDialog a={a} project={project} open={info} onClose={() => setInfo(false)} />
+      <InfoDialog a={a} project={project} open={info} onClose={() => setInfo(false)} controls={scope.controls} />
     </div>
   );
 }
