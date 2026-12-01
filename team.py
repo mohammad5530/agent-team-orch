@@ -1,0 +1,4524 @@
+#!/usr/bin/env python3
+"""team: run a team of coding agents (Codex, Claude and Antigravity) from one lead.
+
+Works for any project. Each agent is a named, persistent thread. The lead
+gives it work, the agent can ask the lead questions and send notes, and it
+keeps its memory: the thread is resumed for every new message, and a small
+memory file survives when the lead starts a fresh thread for it.
+
+Projects
+  team project add ID --root DIR [--name "Title"]   register a project
+  team project list
+  team project rules [ID]                           path of the project's rules file for agents
+  Pick the project with -p ID, the TEAM_PROJECT variable, or by standing inside its root.
+
+Lead commands
+  team spawn NAME --role "..." [--backend codex|claude|antigravity] [--cwd DIR] [--model M]
+             [--effort E] [--sandbox MODE] [--network] [--add-dir DIR] [--mcp NAME]
+             [--group G] [--worktree [BRANCH]] [--turn-timeout MIN]
+             [--context FILE] [--context-from AGENT[:N]] [--image FILE]
+             (--file BRIEF.md | TEXT | -)      create an agent and give it its first brief
+  team send NAME (--file F | TEXT | -)         next message (queued if a turn is running);
+                                               takes --context, --context-from and --image too
+  team model NAME MODEL [--effort E]           switch an agent's model; it keeps its thread
+  team answer NAME QID (--file F | TEXT | -)   answer a question the agent asked
+  team broadcast [--group G] (TEXT | --file F) the same message to every agent, or to one group
+  team list [--group G]                        every agent and its state
+  team status                                  one screen: agents, questions, specs, work graphs, tokens
+  team inbox [--peek]                          unread questions, notes and finished turns
+  team wait [--timeout S]                      block until something arrives, print it, exit
+  team log NAME [--turn N] [--all] [--verbose] readable transcript
+  team last NAME                               the agent's last report
+  team stop NAME                               stop the running turn
+  team reset NAME                              next message starts a fresh thread (memory file kept)
+  team set NAME [--model M] [--effort E] [--sandbox MODE] [--cwd DIR] [--role R] [--network on|off]
+  team memory NAME [--add TEXT]                show or add to an agent's memory file
+  team rm NAME                                 archive an agent
+  team app [--stop]                            open the dashboard in the browser (starts the server
+                                               in the background if needed; builds the page once)
+  team serve [--port 8790] [--read-only]       run the dashboard server in this terminal; its controls
+                                               (answer, message, move specs and tasks) reach the lead's inbox
+  team artifact add PATH [--name ID] [--note T]  a design, prototype or document (file or folder) to hand
+                                               to agents with spawn/send/dag add --artifact ID; also list, show, rm
+  team mcp                                     MCP server (stdio) with the same commands as tools;
+                                               every agent gets it, `team mcp config` wires up a lead
+  team skill show                              how a lead AI orchestrates a team with this tool
+  team skill install [--dir PROJECT]           make that guide findable by Claude Code and Codex
+
+Specs (OpenSpec, in the project's openspec/ folder; the lead and agents both use these)
+  team spec init | list | show ID | validate [ID] | archive ID
+  team spec new ID [--title T] [--why TEXT] [--what TEXT]... [--capability CAP]... [--task TEXT]...
+  team spec task ID TASK [--undo]              tick a task of a change (the board follows)
+  team spec stage ID backlog|in_progress|in_review|in_qa|done|auto [--note TEXT]
+  team spec assign ID AGENT | team spec claim ID
+
+Work graphs (a DAG of tasks with dependencies; -g GRAPH, default "main")
+  team dag new [--title T] [--auto-accept] [--file GRAPH.json | --from-spec CHANGE]
+  team dag add NODE --title T [--desc TEXT] [--dep NODE]... [--agent NAME] [--spec CHANGE]
+               [--backend B --model M --effort E --sandbox S --role R --cwd DIR] [--retries N]
+  team dag link FROM TO | unlink FROM TO | rm NODE | show | list | next
+  team dag set NODE [--status S] [--note TEXT] [--result TEXT] [--agent NAME]
+  team dag done NODE | retry NODE | skip NODE | claim NODE
+  team dag start | pause                       autopilot: brief each task's agent when its
+                                               dependencies are done; a finished turn moves it on
+
+Agent commands (run by the agent inside its turn)
+  team ask (TEXT | --file F | -) [--wait S]    ask the lead; prints the question id
+  team note (TEXT | --file F | -)              progress note or finding
+  team remember (TEXT | --file F | -)          save a durable fact to the agent's memory file
+  team tell NAME (TEXT | --file F | -)         message a teammate directly; wakes it if idle
+  team agents                                  who is on the team
+  team whoami
+
+State lives in AGENT_TEAM_HOME (default ~/.agent-team), outside every
+repository, so worktrees and branch switches do not affect it.
+"""
+import argparse
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+TOOL_DIR = Path(__file__).resolve().parent
+HOME = Path(os.environ.get("AGENT_TEAM_HOME") or (Path.home() / ".agent-team"))
+PROJECTS = HOME / "projects"
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+BACKENDS = ("codex", "claude", "antigravity")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_MAX_RUNNING = 3
+# The board a spec change moves across, and what a task in a work graph can be.
+STAGES = (("backlog", "Backlog"), ("in_progress", "In progress"), ("in_review", "In review"),
+          ("in_qa", "In QA"), ("done", "Done"))
+STAGE_IDS = tuple(s for s, _ in STAGES)
+NODE_STATUS = ("pending", "running", "review", "done", "failed", "blocked", "skipped")
+SPEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+PROJECT = None          # current project id
+AGENTS = None           # its agents folder
+ACTING = None           # "owner" while the dashboard server carries out something its user did
+CONTROLS = True         # whether the dashboard may act at all (team serve --read-only turns it off)
+RESERVED = ("owner", "lead", "autopilot")      # not agent names: they sign history and events
+
+for _s in (sys.stdout, sys.stderr, sys.stdin):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- helpers
+
+class Fail(SystemExit):
+    """What `die` raises: an exit code for the command line, the message for callers that catch it."""
+
+    def __init__(self, msg, code=2):
+        super().__init__(code)
+        self.msg = msg
+
+
+def die(msg, code=2):
+    print(f"team: {msg}", file=sys.stderr)
+    raise Fail(msg, code)
+
+
+def stamp(t=None):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t or time.time()))
+
+
+def age(t):
+    if not t:
+        return "-"
+    s = int(time.time() - t)
+    if s < 90:
+        return f"{s}s"
+    if s < 5400:
+        return f"{s // 60}m"
+    if s < 172800:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def atomic_write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    for _ in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:      # a reader has it open (Windows)
+            time.sleep(0.05)
+    os.replace(tmp, path)
+
+
+def write_same_newlines(path, text):
+    """Rewrite a file in the project's repository without changing its line endings."""
+    try:
+        crlf = b"\r\n" in path.read_bytes()[:4096]
+    except OSError:
+        crlf = False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\r\n" if crlf else "\n") as f:
+        f.write(text)
+
+
+class locked:
+    """A short lock across processes around one read-change-write of a state file."""
+
+    def __init__(self, path):
+        self.lock = path.with_name(path.name + ".lock")
+
+    def __enter__(self):
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.time() + 10
+        while True:
+            try:
+                os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return self
+            except (FileExistsError, PermissionError):
+                try:                 # left behind by a process that died
+                    if time.time() - self.lock.stat().st_mtime > 20:
+                        self.lock.unlink()
+                except OSError:
+                    pass
+                if time.time() > deadline:
+                    raise TimeoutError(f"could not lock {self.lock}")
+                time.sleep(0.03)
+
+    def __exit__(self, *exc):
+        try:
+            self.lock.unlink()
+        except OSError:
+            pass
+
+
+def actor():
+    """Who is acting: the owner on the dashboard, the agent whose turn this is, or the lead."""
+    return ACTING or os.environ.get("TEAM_AGENT") or "lead"
+
+
+def read_json(path, default=None):
+    for _ in range(5):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return default
+        except (json.JSONDecodeError, PermissionError):
+            time.sleep(0.05)
+    return default
+
+
+def read_text(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k.OpenProcess(0x1000, False, int(pid))    # QUERY_LIMITED_INFORMATION
+        if not h:                                     # "access denied" (5) means it exists: a sandboxed
+            return ctypes.get_last_error() == 5       # agent may not look at the lead's processes
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259          # STILL_ACTIVE
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_tree(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.killpg(int(pid), 15)
+        except OSError:
+            try:
+                os.kill(int(pid), 15)
+            except OSError:
+                pass
+
+
+def text_arg(args):
+    if getattr(args, "raw", None) is not None:       # handed over by an MCP tool call
+        t = str(args.raw)
+    elif getattr(args, "file", None):
+        t = Path(args.file).read_text(encoding="utf-8-sig")
+    elif getattr(args, "text", None) == ["-"]:
+        t = sys.stdin.read()
+    else:
+        t = " ".join(getattr(args, "text", None) or [])
+    t = t.strip()
+    if not t:
+        die("no text given (pass TEXT, --file FILE, or - to read stdin)")
+    return t
+
+
+# ---------------------------------------------------------------- projects
+
+def all_projects():
+    out = []
+    if PROJECTS.is_dir():
+        for d in sorted(PROJECTS.iterdir()):
+            p = read_json(d / "project.json")
+            if p:
+                out.append(p)
+    return out
+
+
+def use_project(pid):
+    global PROJECT, AGENTS
+    if not (PROJECTS / pid / "project.json").exists():
+        die(f"no project {pid!r} (see: team project list)")
+    PROJECT, AGENTS = pid, PROJECTS / pid / "agents"
+
+
+def project_info():
+    return read_json(PROJECTS / PROJECT / "project.json") or {}
+
+
+def rules_path():
+    return PROJECTS / PROJECT / "RULES.md"
+
+
+def resolve_project(explicit):
+    pid = explicit or os.environ.get("TEAM_PROJECT")
+    if not pid:
+        here = str(Path.cwd().resolve()).lower()
+        best = None
+        for p in all_projects():
+            root = str(Path(p["root"]).resolve()).lower()
+            if (here == root or here.startswith(root + os.sep)) and (not best or len(root) > len(best[1])):
+                best = (p["id"], root)
+        if best:
+            pid = best[0]
+        elif len(all_projects()) == 1:
+            pid = all_projects()[0]["id"]
+    if not pid:
+        die("which project? pass -p ID, set TEAM_PROJECT, or run: team project add ID --root DIR")
+    use_project(pid)
+
+
+def cmd_project(args):
+    if args.action == "list":
+        ps = all_projects()
+        if not ps:
+            print("no projects yet (team project add ID --root DIR)")
+        for p in ps:
+            n = len(list((PROJECTS / p["id"] / "agents").glob("*/agent.json")))
+            print(f"{p['id']:<20} {n} agents  {p['root']}")
+        return
+    if args.action == "add":
+        if not args.id or not NAME_RE.match(args.id):
+            die("project ids are lowercase letters, digits and dashes")
+        root = Path(args.root or ".").resolve()
+        if not root.is_dir():
+            die(f"no such directory: {root}")
+        d = PROJECTS / args.id
+        if (d / "project.json").exists():
+            die(f"project {args.id!r} already exists")
+        atomic_write(d / "project.json", json.dumps(
+            dict(id=args.id, name=args.name or args.id, root=str(root), created=time.time()), indent=2))
+        (d / "agents").mkdir(parents=True, exist_ok=True)
+        if not (d / "RULES.md").exists():
+            shutil.copyfile(TOOL_DIR / "RULES.default.md", d / "RULES.md")
+        print(f"project {args.id}: root {root}\nrules for its agents: {d / 'RULES.md'}")
+        return
+    if args.action == "rules":
+        resolve_project(args.id or args.project)
+        print(rules_path())
+        return
+    if args.action == "set":         # project-wide defaults for new agents
+        resolve_project(args.id or args.project)
+        p = project_info()
+        for backend, model in (("codex", args.default_model), ("claude", args.default_claude_model),
+                               ("antigravity", args.default_antigravity_model)):
+            if model is not None:
+                p.setdefault("default_models", {})[backend] = model
+        if args.default_effort:
+            p["default_effort"] = args.default_effort
+        if args.max_running:
+            p["max_running"] = args.max_running
+        if args.token_budget is not None:    # 0 lifts it
+            p["token_budget"] = args.token_budget
+        if args.turn_timeout is not None:    # minutes; 0 lifts it
+            p["turn_timeout"] = args.turn_timeout
+        if args.openspec_dir:
+            p["openspec_dir"] = args.openspec_dir
+        if args.backends:            # e.g. "codex", or "codex,claude" to allow both again
+            names = [b.strip() for b in args.backends.split(",") if b.strip()]
+            if any(b not in BACKENDS for b in names):
+                die(f"backends are: {', '.join(BACKENDS)}")
+            p["allowed_backends"] = names
+        atomic_write(PROJECTS / PROJECT / "project.json", json.dumps(p, indent=2))
+        print(json.dumps({k: p.get(k) for k in ("id", "default_models", "default_effort", "max_running", "allowed_backends",
+                                                  "token_budget", "turn_timeout", "openspec_dir")}, indent=2))
+
+
+# ------------------------------------------------------------ agent state
+
+def agent_dir(name):
+    return AGENTS / name
+
+
+def all_agents():
+    out = []
+    if AGENTS and AGENTS.is_dir():
+        for d in sorted(AGENTS.iterdir()):
+            a = read_json(d / "agent.json")
+            if a:
+                out.append(a)
+    return out
+
+
+def load_agent(name):
+    a = read_json(agent_dir(name) / "agent.json")
+    if not a:
+        die(f"no agent named {name!r} in project {PROJECT} (see: team list)")
+    return a
+
+
+def save_agent(a):
+    atomic_write(agent_dir(a["name"]) / "agent.json", json.dumps(a, indent=2))
+
+
+def emit(name, kind, **data):
+    """An event for the lead, written into the agent's own out/ folder."""
+    d = agent_dir(name) / "out"
+    d.mkdir(parents=True, exist_ok=True)
+    ev = dict(kind=kind, agent=name, project=PROJECT, ts=time.time(), **data)
+    atomic_write(d / f"{time.time_ns()}-{kind}.json", json.dumps(ev, indent=2))
+    return ev
+
+
+def out_dirs():
+    """Where events for the lead are written: one folder per agent, and one for the owner."""
+    dirs = [d / "out" for d in AGENTS.iterdir()] if AGENTS.is_dir() else []
+    return dirs + [PROJECTS / PROJECT / "owner" / "out"]
+
+
+def unread_events():
+    evs = []
+    for d in out_dirs():
+        for f in d.glob("*.json"):
+            ev = read_json(f)
+            if ev:
+                evs.append((f, ev))
+    evs.sort(key=lambda x: x[0].name)
+    return evs
+
+
+def recent_events(limit=40):
+    """Read and unread events, newest first (for the dashboard)."""
+    files = []
+    for d in out_dirs():
+        files += [(f, True) for f in d.glob("*.json")]
+        files += [(f, False) for f in (d / "read").glob("*.json")]
+    files.sort(key=lambda x: x[0].name, reverse=True)
+    out = []
+    for f, unread in files[:limit]:
+        ev = read_json(f)
+        if ev:
+            ev["unread"] = unread
+            ev["text"] = (ev.get("text") or "")[:4000]
+            out.append(ev)
+    return out
+
+
+def mark_read(files):
+    for f in files:
+        rd = f.parent / "read"
+        rd.mkdir(exist_ok=True)
+        try:
+            os.replace(f, rd / f.name)
+        except OSError:
+            pass
+
+
+def questions(name):
+    """All questions an agent has asked: {qid: event}."""
+    qs = {}
+    d = agent_dir(name) / "out"
+    for f in list(d.glob("*-question.json")) + list((d / "read").glob("*-question.json")):
+        ev = read_json(f)
+        if ev:
+            qs[ev["qid"]] = ev
+    return qs
+
+
+def open_questions(name):
+    ans = agent_dir(name) / "answers"
+    return {q: ev for q, ev in questions(name).items() if not (ans / f"{q}.json").exists()}
+
+
+def pending(name):
+    return sorted((agent_dir(name) / "queue").glob("*.json"))
+
+
+def runner_pid(name):
+    lock = read_json(agent_dir(name) / "runner.lock")
+    return lock["pid"] if lock and pid_alive(lock.get("pid")) else None
+
+
+def active_turn(name):
+    t = read_json(agent_dir(name) / "turn.active")
+    return t if t and pid_alive(t.get("runner")) else None
+
+
+def state_of(a):
+    """(code, label): code is one of running, starting, pending, waiting, failed, stopped, idle."""
+    name = a["name"]
+    t = active_turn(name)
+    if t:
+        return "running", f"running turn {t['turn']} ({age(t['started'])})"
+    if runner_pid(name):
+        return "starting", "starting"
+    if pending(name):
+        return "pending", "message pending (no runner)"
+    if open_questions(name):
+        return "waiting", "waiting on lead"
+    if a.get("last_status") in ("failed", "stopped"):
+        return a["last_status"], a["last_status"]
+    return "idle", "idle"
+
+
+def enqueue(name, text, sender="lead", qid=None, context=None, images=None, node=None, artifacts=None):
+    q = agent_dir(name) / "queue"
+    q.mkdir(parents=True, exist_ok=True)
+    msg = dict(text=text, sender=sender, ts=time.time())
+    if qid:
+        msg["qid"] = qid
+    if context:
+        msg["context"] = context          # [{label, text}]: background handed over with the message
+    if images:
+        msg["images"] = images            # absolute paths of pictures attached to the message
+    if node:
+        msg["node"] = node                # {graph, id}: this message is the brief of a work-graph task
+    if artifacts:
+        msg["artifacts"] = list(artifacts)    # ids of artifacts in the project; their pictures go along
+        shots = []
+        for i in artifacts:
+            art = read_json(artifacts_dir() / i / "artifact.json") or {}
+            shots += [x for x in [art.get("preview")] + list(art.get("images") or []) if x and Path(x).is_file()]
+        msg["images"] = list(dict.fromkeys(list(msg.get("images") or []) + shots[:8]))
+    atomic_write(q / f"{time.time_ns()}.json", json.dumps(msg, indent=2))
+
+
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
+CONTEXT_CAP = 60000
+
+
+def gather_context(args):
+    """--context FILE and --context-from AGENT[:N] as [{label, text}]."""
+    out = []
+    for f in getattr(args, "context", None) or []:
+        p = Path(f).resolve()
+        if not p.is_file():
+            die(f"context file not found: {p}")
+        t = p.read_text(encoding="utf-8-sig", errors="replace")
+        if len(t) > CONTEXT_CAP:
+            t = t[:CONTEXT_CAP] + f"\n… (cut here; the whole file is at {p})"
+        out.append(dict(label=str(p), text=t))
+    for spec in getattr(args, "context_from", None) or []:
+        other, _, n = spec.partition(":")
+        if not (agent_dir(other) / "agent.json").exists():
+            die(f"--context-from: no agent named {other!r}")
+        reports = sorted((agent_dir(other) / "turns").glob("*.last.md"))[-int(n or 1):]
+        if not reports:
+            die(f"--context-from: {other} has no finished turn yet")
+        for r in reports:
+            out.append(dict(label=f"Report from teammate {other}, turn {int(r.name[:4])}", text=read_text(r).strip()))
+    return out
+
+
+def gather_images(args):
+    out = []
+    for f in getattr(args, "image", None) or []:
+        p = Path(f).resolve()
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
+            die(f"not an image file: {p}")
+        out.append(str(p))
+    return out
+
+
+def spawn_runner(name, env):
+    log = open(agent_dir(name) / "runner.log", "ab")
+    cmd = [sys.executable, str(TOOL_DIR / "team.py"), "-p", PROJECT, "_run", name]
+    kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(HOME), env=env)
+    if os.name == "nt":
+        base = NO_WINDOW | 0x00000200                 # NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen(cmd, creationflags=base | 0x01000000, **kw)   # BREAKAWAY_FROM_JOB
+        except OSError:
+            subprocess.Popen(cmd, creationflags=base, **kw)
+    else:
+        subprocess.Popen(cmd, start_new_session=True, **kw)
+
+
+def start_runner(name):
+    """Start the detached process that runs the agent's turns."""
+    if runner_pid(name):
+        return
+    env = dict(os.environ, AGENT_TEAM_HOME=str(HOME), TEAM_PROJECT=PROJECT)
+    env.pop("TEAM_AGENT", None)      # the runner acts for nobody; each turn names its own agent
+    if os.name == "nt":
+        # Through a helper that exits at once, so the runner has no living parent: stopping whatever
+        # started it together with its process tree (a lead's shell, the dashboard server, another
+        # agent's turn) must not end this agent's turn with it.
+        try:
+            subprocess.run([sys.executable, str(TOOL_DIR / "team.py"), "-p", PROJECT, "_detach", name],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           cwd=str(HOME), env=env, creationflags=NO_WINDOW, timeout=30)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    spawn_runner(name, env)
+
+
+# ----------------------------------------------------------------- prompts
+
+def me(args):
+    name = getattr(args, "as_agent", None) or os.environ.get("TEAM_AGENT")
+    if not name:
+        die("this command is for agents: TEAM_AGENT is not set (or pass --as NAME)")
+    if not (agent_dir(name) / "agent.json").exists():
+        die(f"no agent named {name!r} in project {PROJECT}")
+    return name
+
+
+def preamble(a):
+    name = a["name"]
+    proj = project_info()
+    memory = read_text(agent_dir(name) / "memory.md").strip()
+    rules = read_text(rules_path()).strip()
+    shim = TOOL_DIR / ("team.cmd" if os.name == "nt" else "team")
+    mates = "\n".join(f"  {m['name']:<18} {m.get('role') or ''}" for m in all_agents() if m["name"] != name) \
+        or "  (none yet)"
+    # Antigravity starts a shell command in the alphabetically first of its folders, which need not
+    # be the working directory (the agent's own state folder is one of them, for its MCP tools).
+    shell = ""
+    if a.get("backend") == "antigravity" and a.get("sandbox") == "read-only":
+        shell = ("\nYou are read-only here: you cannot write files, and your shell runs only commands that look, "
+                 "such as cd, ls or Get-ChildItem, cat or Get-Content, grep, rg or Select-String, git status, "
+                 "diff, log and show, and `team`. Anything else, and any redirect or pipe into another program, "
+                 "is refused, and a refused action ends your turn on the spot. Start each shell command by "
+                 "changing to your working directory.")
+    elif a.get("backend") == "antigravity":
+        shell = ("\nYour shell does not always start in your working directory: begin every shell command by "
+                 "changing to it (`cd` or `Set-Location`), and give files by their full path.")
+    return f"""You are "{name}", an agent on the {proj.get('name', PROJECT)} team.
+Role: {a.get('role') or 'builder'}
+Working directory: {a['cwd']}{shell}
+Project root: {proj.get('root', '')}
+
+The lead is another AI session. It briefs you, answers your questions and
+checks your work itself before anything is recorded. The owner (the person
+the team works for) mostly talks to the lead; a message marked as coming
+from the owner is from them directly, and what it says goes. You keep this
+thread: later messages arrive here, with everything above still in view.
+
+{rules}
+
+## Talking to the lead
+
+Run these in your shell (the `team` command is on your PATH; if it is not
+found, call "{shim}" instead):
+
+  team ask "your question"      Records a question for the lead and prints its id (Q1, Q2 ...).
+                                Carry on with whatever does not depend on the answer. The
+                                answer arrives as a later message in this thread.
+  team note "one line"          A progress note, a blocker, or a problem you found in
+                                somebody else's work. Does not interrupt you.
+  team remember "a fact"        Saves a durable fact to your memory file. Use it for things
+                                you would need again if this thread were replaced by a new
+                                one: where things are, conventions, traps you hit.
+
+For long text write it to a file and pass --file PATH instead of quoting it.
+Ask only real questions: something you cannot settle from the files, and
+where a wrong guess would cost real rework. Never ask the owner anything.
+
+## Talking to teammates
+
+Other agents on this team right now (`team agents` prints the current list):
+
+{mates}
+
+  team tell NAME "message"      Sends a message straight to a teammate and wakes it if it is
+                                idle. It arrives in its thread marked as coming from you; its
+                                reply, if it sends one, arrives in yours as a later message.
+                                The lead and the owner can read every such message.
+
+Use it to hand over a result a teammate is waiting for, to ask who owns
+something, or to warn of a change that affects their files. Do not use it
+to hand your own work to somebody else, and do not chat: every message
+costs the other agent a turn. Decisions still go to the lead.
+
+## Specs and the work graph
+
+This project may plan its work as OpenSpec changes (in `openspec/` at the
+project root) and as a graph of tasks that depend on each other. The owner
+watches both on a live dashboard, so keep them true while you work.
+
+  team spec list                A board of the changes: backlog, in progress, in review, in QA, done.
+  team spec show ID             One change: why, what, its tasks and the requirements it adds or changes.
+  team spec task ID 1.2         Tick a task once it is really done (--undo unticks). The board follows.
+  team spec stage ID in_review --note "what to look at"    Move a change on the board yourself.
+  team dag show                 The work graph: every task, what it waits for, who has it.
+  team dag set NODE --status blocked --note "why"          Say where a graph task of yours stands.
+
+When your brief is a task of the work graph, finishing your turn with a
+report is what completes it; the tasks that depend on it start by themselves.
+
+The same commands exist as tools of the `team` MCP server (team_ask,
+team_note, team_tell, spec_show, spec_task, dag_show, dag_update_node ...).
+If your tool list has them, use them instead of the shell: they also work
+where the shell is restricted.
+
+## Ending a turn
+
+Your final message is your report to the lead. Use these headings and
+keep it short: **Done**, **Changed files**, **How to see or check it**
+(the exact command, scene or file), **Not finished or not verified**,
+**Questions and decisions** (ids of open questions; decisions for the
+owner). Say plainly what you did not run or could not verify. If you are
+blocked on a question, say so and stop; you will be resumed with the answer.
+
+## Your memory file (from earlier threads)
+
+{memory or '(empty)'}
+
+## Message from the lead
+"""
+
+
+def message_block(msgs, questions_by_id, backend="codex"):
+    parts = []
+    for m in msgs:
+        sender = m.get("sender", "lead")
+        if m.get("qid"):
+            q = questions_by_id.get(m["qid"], {}).get("text", "")
+            body = (f"Answer from the lead to your question {m['qid']}"
+                    + (f" (\"{q[:300]}\")" if q else "") + f":\n\n{m['text']}")
+        elif sender == "owner":
+            body = ("Message from the owner, the person this team works for, written on the dashboard "
+                    f"(the lead can read it too):\n\n{m['text']}")
+        elif sender != "lead":
+            role = (read_json(agent_dir(sender) / "agent.json") or {}).get("role") or "teammate"
+            body = (f"Message from your teammate \"{sender}\" ({role}), not from the lead:\n\n{m['text']}\n\n"
+                    f"(The lead lets teammates message each other directly, and reads those messages. "
+                    f"If a reply is needed, send it with `team tell {sender} \"...\"`; a decision still "
+                    f"goes to the lead with `team ask`.)")
+        else:
+            body = m["text"]
+        if m.get("context"):
+            ctx = "\n\n".join(f"### {c['label']}\n\n{c['text']}" for c in m["context"])
+            body = (f"## Context handed over by the lead\n\nBackground for the message below. "
+                    f"Read it before you start; do not act on it by itself.\n\n{ctx}\n\n## The message\n\n{body}")
+        arts = [x for x in (read_json(artifacts_dir() / i / "artifact.json") for i in m.get("artifacts") or []) if x]
+        if arts:
+            body += ("\n\n## Artifacts handed over\n\nReference material for the message above: a design, a "
+                     "prototype or a document. Study it before you start.\n\n"
+                     + "\n\n".join(artifact_block(x, backend) for x in arts))
+        if m.get("images"):
+            how = ("They are attached to this message." if backend == "codex"
+                   else "Open each one with your file-reading tool before you answer.")
+            body += "\n\nImages from the lead. " + how + "\n" + "\n".join(f"- {p}" for p in m["images"])
+        parts.append(body)
+    return "\n\n---\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- backends
+
+def mcp_servers_in_codex_config():
+    cfg = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    return sorted(set(re.findall(r"^\[mcp_servers\.([A-Za-z0-9_-]+)\]", read_text(cfg), re.M)))
+
+
+def team_mcp(name):
+    """How an agent's CLI starts this tool's MCP server (see cmd_mcp) for that agent."""
+    if os.environ.get("TEAM_NO_MCP"):
+        return None
+    return dict(command=sys.executable, args=[str(TOOL_DIR / "team.py"), "mcp"],
+                env=dict(TEAM_AGENT=name, TEAM_PROJECT=PROJECT, AGENT_TEAM_HOME=str(HOME),
+                         PYTHONIOENCODING="utf-8"))
+
+
+def codex_cmd(a, last_path, images=()):
+    exe = os.environ.get("TEAM_CODEX_BIN") or shutil.which("codex")
+    if not exe:
+        raise RuntimeError("codex is not on PATH (set TEAM_CODEX_BIN)")
+    roots = [str(agent_dir(a["name"]))] + list(a.get("add_dirs") or [])
+    cfg = [
+        "-c", f'model_reasoning_effort="{a.get("effort") or "medium"}"',
+        "-c", 'model_reasoning_summary="detailed"',
+        "-c", "model_supports_reasoning_summaries=true",
+        "-c", f'sandbox_mode="{a["sandbox"]}"',
+        "-c", "sandbox_workspace_write.writable_roots=[" + ",".join(f"'{r}'" for r in roots) + "]",
+        "-c", "sandbox_workspace_write.network_access=" + ("true" if a.get("network") else "false"),
+    ]
+    # MCP servers in the owner's Codex config may reach production systems:
+    # they are off for team agents unless the lead names them with --mcp.
+    own = team_mcp(a["name"])
+    for m in mcp_servers_in_codex_config():
+        if m not in (a.get("mcp") or []) and not (own and m == "team"):
+            cfg += ["-c", f"mcp_servers.{m}.enabled=false"]
+    if own:                          # JSON strings are valid TOML strings
+        q = json.dumps
+        cfg += ["-c", f"mcp_servers.team.command={q(own['command'])}",
+                "-c", "mcp_servers.team.args=[" + ",".join(q(x) for x in own["args"]) + "]",
+                "-c", "mcp_servers.team.env={" + ",".join(f"{k}={q(v)}" for k, v in own["env"].items()) + "}"]
+    common = ["--json", "--skip-git-repo-check", "-o", str(last_path)]
+    if a.get("model"):
+        common += ["-m", a["model"]]
+    pics = [x for p in images for x in ("-i", p)]    # before the other flags: -i takes several values
+    if a.get("thread_id"):
+        return [exe, "exec", "resume", a["thread_id"]] + pics + common + cfg + ["-"]
+    return [exe, "exec"] + pics + ["-C", a["cwd"]] + common + cfg + ["-"]
+
+
+def claude_cmd(a, last_path):
+    exe = os.environ.get("TEAM_CLAUDE_BIN") or shutil.which("claude")
+    if not exe:
+        raise RuntimeError("claude is not on PATH (set TEAM_CLAUDE_BIN)")
+    cmd = [exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+           "--add-dir", str(agent_dir(a["name"]))]
+    for d in a.get("add_dirs") or []:
+        cmd += ["--add-dir", d]
+    if a.get("model"):
+        cmd += ["--model", a["model"]]
+    if artifacts_dir().is_dir():
+        cmd += ["--add-dir", str(artifacts_dir())]
+    own = team_mcp(a["name"])
+    tools = ",mcp__team" if own else ""
+    if own:
+        cfg = agent_dir(a["name"]) / "mcp.json"
+        atomic_write(cfg, json.dumps({"mcpServers": {"team": own}}, indent=2))
+        cmd += ["--mcp-config", str(cfg)]
+    # Claude Code has no OS sandbox here; the mode maps to its permission system.
+    if a["sandbox"] == "read-only":
+        cmd += ["--allowedTools", "Read,Grep,Glob,Bash(team:*)" + tools]
+    elif a["sandbox"] == "workspace-write":
+        cmd += ["--permission-mode", "acceptEdits", "--allowedTools", "Bash" + tools]
+    else:
+        cmd += ["--permission-mode", "bypassPermissions"]
+    if a.get("thread_id"):
+        cmd += ["--resume", a["thread_id"]]
+    return cmd
+
+
+AGY_EFFORT_RE = re.compile(r"-(low|medium|high|xhigh|max)$")     # Antigravity model ids may carry the level
+# What a read-only Antigravity agent may run in its shell: commands that only look.
+AGY_READ_COMMANDS = (
+    "team", "cd", "Set-Location", "Push-Location", "Pop-Location", "pwd", "Get-Location", "ls", "dir",
+    "Get-ChildItem", "tree", "cat", "type", "Get-Content", "head", "tail", "wc", "sort", "uniq",
+    "Measure-Object", "Select-Object", "Sort-Object", "Select-String", "grep", "rg", "findstr", "Test-Path",
+    "Get-Item", "Resolve-Path", "stat", "file", "which", "where", "Get-Command", "echo", "Write-Output")
+AGY_READ_GIT = ("status", "diff", "log", "show", "branch", "ls-files", "blame", "rev-parse")
+
+
+def agy_read_rule():
+    """One allow rule for a read-only Antigravity agent: a chain (`;` or `|`) of commands that only
+    look, none with a redirect, a subexpression, a script block or a variable. A plain prefix rule
+    would not do: on Windows a command with a quoted argument has to match its rule exactly."""
+    names = "|".join(re.escape(c) for c in AGY_READ_COMMANDS)
+    git = r"git(?: -C (?:\"[^\"]*\"|'[^']*'|[^\s;|&<>`${}()]+))? (?:" + "|".join(AGY_READ_GIT) + ")"
+    one = rf"(?:{names}|{git})(?:\s[^;|&<>`${{}}()]*)?"
+    return rf"command(regex:(?i)^\s*{one}(?:\s*[;|]\s*{one})*\s*$)"
+
+
+def antigravity_cmd(a):
+    """Headless Antigravity CLI: one prompt as a JSON line on stdin, events as JSON lines on stdout."""
+    exe = os.environ.get("TEAM_AGY_BIN") or shutil.which("agy") or shutil.which("antigravity")
+    if not exe:
+        raise RuntimeError("the Antigravity CLI (agy) is not on PATH (set TEAM_AGY_BIN)")
+    adir = agent_dir(a["name"])
+    cmd = [exe, "--input-format", "stream-json", "--output-format", "stream-json", "--add-dir", str(adir)]
+    for d in a.get("add_dirs") or []:
+        cmd += ["--add-dir", d]
+    if a.get("model"):
+        cmd += ["--model", a["model"]]
+    if a.get("effort") and a.get("model") and not AGY_EFFORT_RE.search(a["model"]):
+        cmd += ["--effort", a["effort"]]
+    # No OS sandbox is relied on here: the mode maps to Antigravity's permission rules, given for
+    # this run only. In headless mode anything that would ask is refused, so what is not allowed
+    # below does not happen.
+    allow, deny = ["mcp(team/*)", "command(team)", f"read_file({artifacts_dir()})"], []
+    if a["sandbox"] == "read-only":
+        allow.append(agy_read_rule())
+        deny.append("write_file(*)")
+    elif a["sandbox"] == "workspace-write":
+        cmd += ["--mode", "accept-edits"]
+        allow.append("command(*)")
+        if a.get("network"):
+            allow.append("read_url(*)")
+    else:
+        cmd.append("--dangerously-skip-permissions")
+    settings = adir / "antigravity-settings.json"
+    atomic_write(settings, json.dumps({"permissions": {"allow": allow, "deny": deny}, "showThinking": True}, indent=2))
+    cmd += ["--settings", str(settings)]
+    own = team_mcp(a["name"])
+    if own:                          # a workspace folder's .agents/mcp_config.json is read at start
+        atomic_write(adir / ".agents" / "mcp_config.json", json.dumps({"mcpServers": {"team": own}}, indent=2))
+    if a.get("thread_id"):
+        cmd += ["--conversation", a["thread_id"]]
+    return cmd
+
+
+def scan_event(backend, ev, st):
+    """Pull thread id, usage, errors and the last message out of one raw event."""
+    t = ev.get("type")
+    if backend == "codex":
+        if t == "thread.started" and ev.get("thread_id"):
+            st["thread_id"] = ev["thread_id"]
+        elif t == "turn.completed":
+            st["usage"] = ev.get("usage") or {}
+        elif t == "turn.failed":
+            st["status"], st["error"] = "failed", json.dumps(ev.get("error") or ev)[:2000]
+        elif t == "error":
+            st["error"] = str(ev.get("message") or ev)[:2000]
+        elif t == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
+            txt = (ev["item"].get("text") or "").strip()
+            if txt:
+                st["last"] = txt
+    elif backend == "antigravity":
+        k = ev.get("event")
+        if k == "init" and ev.get("conversation_id"):
+            st["thread_id"] = ev["conversation_id"]
+        elif k == "step_update":
+            su = ev.get("step_update") or {}
+            if su.get("step_type") == "agent_response":
+                said = st.setdefault("_said", {})
+                i = su.get("step_index")
+                said[i] = said.get(i, "") + (su.get("text_delta") or "")
+                if said[i].strip():
+                    st["last"] = said[i].strip()
+        elif k == "result":
+            r = ev.get("result") or {}
+            u = r.get("usage") or {}
+            st["usage"] = dict(input_tokens=u.get("input_tokens", 0) + u.get("cache_read_tokens", 0),
+                               cached_input_tokens=u.get("cache_read_tokens", 0),
+                               output_tokens=u.get("output_tokens", 0),
+                               reasoning_output_tokens=u.get("thinking_tokens", 0))
+            said = (r.get("response") or "").strip()
+            if said:
+                st["last"] = said
+            denied = ", ".join(sorted({d.get("action", "?") for d in r.get("denied_actions") or []}))
+            if r.get("status") not in (None, "SUCCESS"):
+                st["status"], st["error"] = "failed", str(r.get("error") or r.get("status"))[:2000]
+            elif denied and not said:
+                st["status"] = "failed"
+                st["error"] = (f"Antigravity stopped the turn: the agent tried something its permissions do not "
+                               f"allow ({denied}), and a headless run cannot ask. A read-only Antigravity agent "
+                               "may only run commands that look (ls, cat, grep, git status ...) and `team`. Send "
+                               "it on with that in mind, or widen it: team set NAME --sandbox workspace-write.")
+    else:
+        if ev.get("session_id"):
+            st["thread_id"] = ev["session_id"]
+        if t == "assistant":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if b.get("type") == "text" and b.get("text", "").strip():
+                    st["last"] = b["text"].strip()
+        elif t == "result":
+            u = ev.get("usage") or {}
+            st["usage"] = dict(
+                input_tokens=u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                + u.get("cache_creation_input_tokens", 0),
+                cached_input_tokens=u.get("cache_read_input_tokens", 0),
+                output_tokens=u.get("output_tokens", 0), cost_usd=ev.get("total_cost_usd") or 0)
+            if ev.get("result"):
+                st["last"] = str(ev["result"]).strip()
+            if ev.get("is_error"):
+                st["status"], st["error"] = "failed", str(ev.get("result") or ev.get("subtype"))[:2000]
+
+
+# ------------------------------------------------------------------ runner
+
+def running_count(exclude):
+    return sum(1 for a in all_agents() if a["name"] != exclude and active_turn(a["name"]))
+
+
+MARK_RE = re.compile(r"@@TEAM:([A-Za-z0-9+/=]+)@@")
+
+
+def agent_emit(name, kind, **data):
+    """An agent-side event. A read-only sandbox cannot write the file, so the
+    event is printed as a marker instead and the agent's runner, which reads
+    every command's output, records it."""
+    try:
+        return emit(name, kind, **data)
+    except OSError:
+        import base64
+        import uuid
+        payload = dict(kind=kind, id=uuid.uuid4().hex, data=data)
+        print("@@TEAM:" + base64.b64encode(json.dumps(payload).encode()).decode() + "@@")
+        return None
+
+
+def take_markers(name, line, seen):
+    """Record the events an agent printed as markers (see agent_emit)."""
+    import base64
+    for m in MARK_RE.finditer(line):
+        try:
+            p = json.loads(base64.b64decode(m.group(1)))
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if p.get("id") in seen:
+            continue
+        seen.add(p.get("id"))
+        if p["kind"] == "remember":
+            with open(agent_dir(name) / "memory.md", "a", encoding="utf-8") as f:
+                f.write(f"- {p['data'].get('text', '')} ({stamp()[:10]})\n")
+        else:
+            emit(name, p["kind"], **p["data"])
+
+
+def deliver_tells(name):
+    """Hand this agent's messages for teammates to them, and wake them."""
+    out = agent_dir(name) / "out"
+    for f in list(out.glob("*-tell.json")) + list((out / "read").glob("*-tell.json")):
+        ev = read_json(f)
+        if not ev or ev.get("delivered"):
+            continue
+        to = ev.get("to")
+        if to and (agent_dir(to) / "agent.json").exists():
+            enqueue(to, ev.get("text", ""), sender=name)
+            start_runner(to)
+            ev["delivered"] = time.time()
+        else:
+            ev["delivered"], ev["error"] = time.time(), "no such agent"
+        try:
+            atomic_write(f, json.dumps(ev, indent=2))
+        except OSError:
+            pass
+
+
+def run_turn(name, files, msgs):
+    a = load_agent(name)
+    adir = agent_dir(name)
+    backend = a.get("backend", "codex")
+    n = a.get("turns", 0) + 1
+    tdir = adir / "turns"
+    tdir.mkdir(exist_ok=True)
+    base = tdir / f"{n:04d}"
+    fresh = not a.get("thread_id")
+    body = message_block(msgs, questions(name), backend)
+    prompt = (preamble(a) + "\n" if fresh else "") + body
+    atomic_write(base.with_suffix(".prompt.md"), prompt)
+    last_path = base.with_suffix(".last.md")
+    started = time.time()
+    images = [p for m in msgs for p in m.get("images") or [] if Path(p).is_file()]
+    meta = dict(turn=n, started=started, fresh_thread=fresh, backend=backend,
+                model=model_label(a), effort=effort_label(a),
+                messages=[dict(sender=m.get("sender", "lead"), text=m["text"], qid=m.get("qid"), ts=m.get("ts"),
+                               images=m.get("images") or [], node=m.get("node"),
+                               artifacts=[dict(id=x["id"], title=x.get("title"), entry=x.get("entry"), count=x.get("count"),
+                                               preview=bool(x.get("preview")))
+                                          for x in (read_json(artifacts_dir() / i / "artifact.json") for i in m.get("artifacts") or []) if x],
+                               context=[dict(label=c["label"], chars=len(c["text"]), text=c["text"][:20000])
+                                        for c in m.get("context") or []])
+                          for m in msgs])
+    atomic_write(base.with_suffix(".meta.json"), json.dumps(meta, indent=2))
+
+    env = dict(os.environ, TEAM_AGENT=name, TEAM_PROJECT=PROJECT, AGENT_TEAM_HOME=str(HOME),
+               TEAM_PYTHON=sys.executable,
+               PATH=str(TOOL_DIR) + os.pathsep + os.environ.get("PATH", ""))
+    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+        env.pop(k, None)
+    # A sandbox may run commands as another OS user; git then refuses the
+    # repository ("dubious ownership") unless these folders are marked safe.
+    # Git honours safe.directory only from a global or system config (not from
+    # -c or GIT_CONFIG_* variables), so the agent gets its own global config
+    # that includes the owner's and adds the folders it works in.
+    safe = sorted({Path(a["cwd"]).as_posix(), Path(project_info().get("root") or a["cwd"]).as_posix()})
+    own = Path(os.environ.get("GIT_CONFIG_GLOBAL") or Path.home() / ".gitconfig")
+    gitcfg = (f"[include]\n\tpath = {own.as_posix()}\n" if own.is_file() else "") + \
+        "[safe]\n" + "".join(f"\tdirectory = {d}\n" for d in safe)
+    atomic_write(adir / "gitconfig", gitcfg)
+    env["GIT_CONFIG_GLOBAL"] = str(adir / "gitconfig")
+    st = dict(status="ok", error="", usage={}, last="", thread_id=a.get("thread_id"))
+    seen_marks = set()
+    turn_over = threading.Event()
+
+    def courier():                  # teammates get this agent's messages while its turn is still running
+        while not turn_over.wait(1.0):
+            try:
+                deliver_tells(name)
+            except Exception:
+                pass
+    threading.Thread(target=courier, daemon=True).start()
+    try:
+        budget = int(project_info().get("token_budget") or 0)
+        if budget:
+            spent = sum((x.get("usage") or {}).get(k, 0) for x in all_agents() for k in ("input_tokens", "output_tokens"))
+            if spent >= budget:
+                raise RuntimeError(f"the project's token budget is used up ({spent:,} of {budget:,} tokens). "
+                                   f"Raise it with: team project set {PROJECT} --token-budget N")
+        payload = prompt
+        if backend == "codex":
+            cmd = codex_cmd(a, last_path, images)
+        elif backend == "antigravity":
+            cmd = antigravity_cmd(a)
+            payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+        else:
+            cmd = claude_cmd(a, last_path)
+        with open(base.with_suffix(".stderr.txt"), "wb") as errf:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf,
+                                    cwd=a["cwd"], env=env, creationflags=NO_WINDOW,
+                                    start_new_session=os.name != "nt")
+            atomic_write(adir / "turn.active", json.dumps(
+                dict(turn=n, started=started, pid=proc.pid, runner=os.getpid())))
+            limit = float(a.get("turn_timeout") or project_info().get("turn_timeout") or 0)    # minutes
+
+            def watchdog():             # a turn that hangs must not hold its place in the queue for ever
+                if not turn_over.wait(limit * 60) and proc.poll() is None:
+                    st["status"], st["error"] = "failed", f"the turn was stopped after {limit:g} minutes (turn timeout)"
+                    kill_tree(proc.pid)
+            if limit > 0:
+                threading.Thread(target=watchdog, daemon=True).start()
+            proc.stdin.write(payload.encode("utf-8"))
+            proc.stdin.close()
+            with open(base.with_suffix(".events.jsonl"), "a", encoding="utf-8") as evf:
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        ev = {"type": "raw", "text": line}
+                    evf.write(json.dumps({"ts": time.time(), "event": ev}) + "\n")
+                    evf.flush()
+                    if "@@TEAM:" in line:
+                        take_markers(name, line, seen_marks)
+                    before = st["thread_id"]
+                    scan_event(backend, ev, st)
+                    if st["thread_id"] != before:
+                        cur = load_agent(name)       # the lead may have changed the model meanwhile
+                        cur["thread_id"] = st["thread_id"]
+                        save_agent(cur)
+            rc = proc.wait()
+        if rc != 0 and st["status"] == "ok":
+            st["status"] = "failed"
+            st["error"] = (st["error"] or read_text(base.with_suffix(".stderr.txt"))[-1500:]
+                           or f"{backend} exited with code {rc}")
+    except Exception as e:          # CLI missing, bad cwd ...
+        st["status"], st["error"] = "failed", f"{type(e).__name__}: {e}"
+
+    turn_over.set()
+    try:
+        deliver_tells(name)
+    except Exception:
+        pass
+    status = "stopped" if (adir / "stop.flag").exists() else st["status"]
+    try:
+        (adir / "turn.active").unlink()
+    except OSError:
+        pass
+    last_msg = read_text(last_path).strip() or st["last"]
+    if last_msg and not last_path.exists():
+        atomic_write(last_path, last_msg)
+
+    a = load_agent(name)            # the thread id was saved during the turn
+    a["turns"] = n
+    a["last_status"] = status
+    a["last_activity"] = time.time()
+    tot = a.setdefault("usage", {})
+    for k, v in st["usage"].items():
+        if isinstance(v, (int, float)):
+            tot[k] = tot.get(k, 0) + v
+    save_agent(a)
+    done = adir / "queue" / "done"
+    done.mkdir(exist_ok=True)
+    for f in files:
+        try:
+            os.replace(f, done / f"{n:04d}-{f.name}")
+        except OSError:
+            pass
+    meta.update(ended=time.time(), status=status, usage=st["usage"], error=st["error"])
+    atomic_write(base.with_suffix(".meta.json"), json.dumps(meta, indent=2))
+    emit(name, "turn_done" if status == "ok" else "turn_" + status, turn=n,
+         seconds=int(time.time() - started), usage=st["usage"], text=last_msg, error=st["error"],
+         open_questions=sorted(open_questions(name)))
+    for m in msgs:                  # a brief that was a task of a work graph: record how it ended
+        nd = m.get("node") or {}
+        if nd.get("graph") and nd.get("id"):
+            try:
+                dag_turn_done(nd["graph"], nd["id"], name, status, last_msg, n, st["error"])
+            except Exception as e:
+                print(f"work graph {nd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+    return status
+
+
+def cmd_run(args):
+    name = args.name
+    adir = agent_dir(name)
+    lock = adir / "runner.lock"
+    deadline = time.time() + 5
+    while True:                      # one runner per agent
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, json.dumps({"pid": os.getpid(), "ts": time.time()}).encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            holder = read_json(lock) or {}
+            if not pid_alive(holder.get("pid")):
+                try:
+                    lock.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.time() > deadline:
+                return               # the live runner will pick the message up
+            time.sleep(0.3)
+    try:
+        (adir / "stop.flag").unlink(missing_ok=True)
+        while True:
+            files, msgs = [], []
+            for f in pending(name):
+                m = read_json(f)
+                if not m:
+                    continue
+                if m.get("qid") and (adir / "answers" / f"{m['qid']}.consumed").exists():
+                    done = adir / "queue" / "done"       # already read with ask --wait
+                    done.mkdir(exist_ok=True)
+                    os.replace(f, done / f"consumed-{f.name}")
+                    continue
+                files.append(f)
+                msgs.append(m)
+            if not msgs:
+                break
+            cap = int(os.environ.get("TEAM_MAX_RUNNING") or
+                      project_info().get("max_running", DEFAULT_MAX_RUNNING))
+            while running_count(name) >= cap and not (adir / "stop.flag").exists():
+                time.sleep(5)
+            if run_turn(name, files, msgs) != "ok":
+                break                # leave later messages queued; the lead decides
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------- lead commands
+
+def make_worktree(name, branch=None):
+    """A git worktree of the project for one agent, outside the repository, on its own branch."""
+    root = project_info()["root"]
+    wt = PROJECTS / PROJECT / "worktrees" / name
+    if wt.exists():
+        die(f"{wt} already exists; remove it (git worktree remove) or pass --cwd instead")
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    branch = branch or f"team/{name}"
+    git = ["git", "-C", root, "worktree", "add"]
+    try:
+        r = subprocess.run(git + ["-b", branch, str(wt)], capture_output=True, text=True, creationflags=NO_WINDOW)
+        if r.returncode:             # the branch exists already: check it out there
+            r = subprocess.run(git + [str(wt), branch], capture_output=True, text=True, creationflags=NO_WINDOW)
+    except OSError as e:
+        die(f"git is needed for --worktree: {e}")
+    if r.returncode:
+        die(f"could not create a worktree for {name}: {(r.stderr or r.stdout).strip()[-400:]}")
+    return wt
+
+
+def create_agent(name, text, backend="codex", role="", cwd=None, model=None, effort=None,
+                 sandbox="workspace-write", network=False, add_dirs=(), mcp=(), group="", worktree=None,
+                 turn_timeout=None, context=None, images=None, node=None, artifacts=None):
+    """Register an agent and give it its first brief. Dies with a message if it cannot."""
+    if not NAME_RE.match(name or ""):
+        die("agent names are lowercase letters, digits and dashes (max 31)")
+    if name in RESERVED:
+        die(f"{name!r} cannot be an agent's name")
+    if backend not in BACKENDS:
+        die(f"backends are: {', '.join(BACKENDS)}")
+    if sandbox not in SANDBOXES:
+        die(f"sandboxes are: {', '.join(SANDBOXES)}")
+    adir = agent_dir(name)
+    if (adir / "agent.json").exists():
+        die(f"agent {name!r} already exists (team send {name} ..., or team rm {name})")
+    proj = project_info()            # the project's defaults apply where the lead names no model or effort
+    allowed = proj.get("allowed_backends")
+    if allowed and backend not in allowed:
+        die(f"project {PROJECT} allows only these backends: {', '.join(allowed)} "
+            f"(change with: team project set {PROJECT} --backends ...)")
+    if cwd and not Path(cwd).resolve().is_dir():
+        die(f"working directory does not exist: {Path(cwd).resolve()}")
+    if worktree is not None:
+        cwd = make_worktree(name, worktree or None)
+    cwd = Path(cwd or proj["root"]).resolve()
+    if not cwd.is_dir():
+        die(f"working directory does not exist: {cwd}")
+    adir.mkdir(parents=True, exist_ok=True)
+    a = dict(name=name, role=role or "", backend=backend,
+             model=model or (proj.get("default_models") or {}).get(backend) or "",
+             effort=effort or proj.get("default_effort") or "medium", cwd=str(cwd), sandbox=sandbox,
+             network=bool(network), add_dirs=[str(Path(d).resolve()) for d in (add_dirs or [])],
+             mcp=list(mcp or []), group=group or "", thread_id=None, turns=0, created=time.time(),
+             last_activity=time.time(), usage={})
+    if worktree is not None:
+        a["worktree"] = str(cwd)
+    if turn_timeout:
+        a["turn_timeout"] = turn_timeout
+    save_agent(a)
+    (adir / "memory.md").touch()
+    enqueue(name, text, context=context, images=images, node=node, artifacts=artifacts)
+    start_runner(name)
+    return a
+
+
+def cmd_spawn(args):
+    text = text_arg(args)
+    context, images = gather_context(args), gather_images(args)
+    arts = gather_artifacts(getattr(args, "artifact", None))
+    a = create_agent(args.name, text, backend=args.backend, role=args.role, cwd=args.cwd, model=args.model,
+                     effort=args.effort, sandbox=args.sandbox, network=args.network, add_dirs=args.add_dir,
+                     mcp=args.mcp, group=args.group, worktree=args.worktree, turn_timeout=args.turn_timeout,
+                     context=context, images=images, artifacts=arts)
+    extra = (f", {len(context)} context item(s)" if context else "") + (f", {len(images)} image(s)" if images else "") \
+        + (f", artifact(s) {', '.join(arts)}" if arts else "")
+    print(f"spawned {a['name']} ({a['backend']}, {a['sandbox']}, cwd {a['cwd']}{extra}). Follow with: team wait")
+
+
+def cmd_send(args):
+    load_agent(args.name)
+    arts = gather_artifacts(getattr(args, "artifact", None))
+    enqueue(args.name, text_arg(args), context=gather_context(args), images=gather_images(args), artifacts=arts)
+    start_runner(args.name)
+    t = active_turn(args.name)
+    print(f"queued for {args.name}" + (f" with artifact(s) {', '.join(arts)}" if arts else "")
+          + (f" (turn {t['turn']} is running; delivered when it ends)" if t else ""))
+
+
+def cmd_broadcast(args):
+    """The same message to every agent, or to every agent of one group."""
+    text = text_arg(args)
+    names = [a["name"] for a in all_agents() if not args.group or a.get("group") == args.group]
+    if not names:
+        die("no agents" + (f" in group {args.group!r}" if args.group else "") + " (see: team list)")
+    for n in names:
+        enqueue(n, text)
+        start_runner(n)
+    print(f"queued for {len(names)} agent(s): {', '.join(names)}")
+
+
+def cmd_answer(args):
+    name = args.name
+    load_agent(name)
+    qid = args.qid.upper()
+    if qid not in questions(name):
+        die(f"{name} has no question {qid} (open: {', '.join(sorted(open_questions(name))) or 'none'})")
+    text = text_arg(args)
+    atomic_write(agent_dir(name) / "answers" / f"{qid}.json",
+                 json.dumps(dict(qid=qid, text=text, ts=time.time()), indent=2))
+    enqueue(name, text, qid=qid)
+    start_runner(name)
+    print(f"answer to {qid} sent to {name}")
+
+
+def fmt_usage(u):
+    if not u:
+        return "-"
+    k = lambda v: f"{v / 1000:.0f}k" if v >= 1000 else str(int(v))
+    return f"{k(u.get('input_tokens', 0))} in / {k(u.get('output_tokens', 0))} out"
+
+
+def cmd_list(args):
+    agents = all_agents()
+    if not agents:
+        print(f"no agents in {PROJECT} yet (team spawn NAME --role ... TEXT)")
+        return
+    want = getattr(args, "group", None)
+    if want:
+        agents = [a for a in agents if a.get("group") == want]
+    rows = [("NAME", "GROUP", "STATE", "TURNS", "BACKEND", "MODEL", "SANDBOX", "ACTIVE", "TOKENS", "OPEN Q", "ROLE")]
+    for a in agents:
+        rows.append((a["name"], a.get("group") or "-", state_of(a)[1], str(a.get("turns", 0)), a.get("backend", "codex"),
+                     a.get("model") or "(default)", a["sandbox"], age(a.get("last_activity")),
+                     fmt_usage(a.get("usage")), ",".join(sorted(open_questions(a["name"]))) or "-",
+                     (a.get("role") or "")[:40]))
+    w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+
+
+def indent(t, pad="  "):
+    return "\n".join(pad + l for l in str(t).splitlines())
+
+
+def print_event(ev):
+    k, name = ev["kind"], ev["agent"]
+    head = f"[{stamp(ev['ts'])}] {name}"
+    if k == "question":
+        print(f"{head} · QUESTION {ev['qid']}\n{indent(ev['text'])}\n  -> team answer {name} {ev['qid']} \"...\"")
+    elif k == "note":
+        print(f"{head} · note\n{indent(ev['text'])}")
+    elif k == "tell":
+        print(f"{head} -> {ev.get('to')} · message between agents\n{indent(ev.get('text', ''))}")
+    elif k == "owner_note":
+        print(f"{head} · NOTE FROM THE OWNER (sent from the dashboard)\n{indent(ev.get('text', ''))}")
+    elif k == "owner_did":
+        print(f"{head} · on the dashboard\n{indent(ev.get('text', ''))}")
+    elif k == "spec":
+        print(f"{head} · SPEC {ev.get('change')} -> {ev.get('stage')}\n{indent(ev.get('text', ''))}")
+    elif k == "dag":
+        print(f"{head} · GRAPH {ev.get('graph')} · task {ev.get('node')} -> {ev.get('status')}\n{indent(ev.get('text', ''))}")
+    elif k.startswith("turn_"):
+        label = {"turn_done": "DONE", "turn_failed": "FAILED", "turn_stopped": "STOPPED"}.get(k, k)
+        extra = f" · open questions: {', '.join(ev['open_questions'])}" if ev.get("open_questions") else ""
+        print(f"{head} · TURN {ev['turn']} {label} ({ev.get('seconds', 0)}s, {fmt_usage(ev.get('usage'))}){extra}")
+        if ev.get("error") and k != "turn_done":
+            print(indent("error: " + ev["error"]))
+        if ev.get("text"):
+            print(indent(ev["text"]))
+    else:
+        print(f"{head} · {k}\n{indent(json.dumps(ev))}")
+    print()
+
+
+def cmd_inbox(args):
+    evs = unread_events()
+    if not evs:
+        print("inbox empty")
+    for _, ev in evs:
+        print_event(ev)
+    if not args.peek:
+        mark_read([f for f, _ in evs])
+    busy = [a["name"] for a in all_agents() if runner_pid(a["name"])]
+    if busy:
+        print("still working: " + ", ".join(busy))
+
+
+def cmd_wait(args):
+    deadline = time.time() + args.timeout
+    news = lambda: any(ev["kind"] != "tell" for _, ev in unread_events())   # teammates' chatter does not wake the lead
+    while True:
+        if news():
+            time.sleep(1.5)          # let a burst land together
+            cmd_inbox(argparse.Namespace(peek=False))
+            return
+        if not any(runner_pid(a["name"]) for a in all_agents()):
+            time.sleep(1)
+            if news():
+                continue
+            print("nothing is running and the inbox is empty")
+            sys.exit(4)
+        if time.time() > deadline:
+            print(f"no news after {args.timeout}s; still working: "
+                  + ", ".join(a["name"] for a in all_agents() if runner_pid(a["name"])))
+            sys.exit(3)
+        time.sleep(1)
+
+
+# -------------------------------------------------------------- transcript
+
+def _short(v, n=4000):
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    return s if len(s) <= n else s[:n] + f"\n… (+{len(s) - n} characters)"
+
+
+def codex_entries(recs):
+    out, by_id = [], {}
+    for rec in recs:
+        ev, ts = rec.get("event") or {}, rec.get("ts")
+        t = ev.get("type")
+        if t == "turn.failed":
+            out.append(dict(ts=ts, kind="error", text=json.dumps(ev.get("error") or ev)))
+            continue
+        if t not in ("item.started", "item.updated", "item.completed"):
+            continue
+        it = ev.get("item") or {}
+        it_t, done = it.get("type"), t == "item.completed"
+        e = None
+        if it_t == "agent_message":
+            if (it.get("text") or "").strip():
+                e = dict(kind="message", text=it["text"].strip())
+        elif it_t == "reasoning":
+            if (it.get("text") or "").strip():
+                e = dict(kind="thinking", text=it["text"].strip())
+        elif it_t == "command_execution":
+            code = it.get("exit_code")
+            e = dict(kind="command", command=it.get("command", ""),
+                     output=_short((it.get("aggregated_output") or "").rstrip(), 6000), exit_code=code,
+                     state="running" if not done else ("done" if code in (0, None) else "failed"))
+        elif it_t == "file_change":
+            e = dict(kind="edit", state="done" if done else "running",
+                     changes=[dict(path=c.get("path", ""), kind=c.get("kind", "")) for c in it.get("changes") or []])
+        elif it_t == "todo_list":
+            e = dict(kind="todo", items=[dict(text=i.get("text", ""), done=bool(i.get("completed")))
+                                         for i in it.get("items") or []])
+        elif it_t == "web_search":
+            e = dict(kind="search", text=it.get("query", ""))
+        elif it_t == "mcp_tool_call":
+            e = dict(kind="tool", name=f"{it.get('server', '')}.{it.get('tool', '')}",
+                     args=_short(it.get("arguments") or "", 1500), output=_short(it.get("result") or "", 3000),
+                     state="running" if not done else ("failed" if it.get("error") else "done"))
+        elif it_t == "error":
+            msg = str(it.get("message") or "")
+            # Codex's own notices about its config and about a model switch are not errors.
+            if "unrecognized configuration settings" not in msg and "session was recorded with model" not in msg:
+                e = dict(kind="error", text=msg)
+        elif it_t:
+            e = dict(kind="tool", name=it_t, args=_short({k: v for k, v in it.items() if k not in ("id", "type")}, 1500),
+                     output="", state="done" if done else "running")
+        if not e:
+            continue
+        if done:
+            e["ended"] = ts
+        iid = it.get("id")
+        if iid and iid in by_id:
+            by_id[iid].update(e)
+        else:
+            e["ts"] = ts
+            out.append(e)
+            if iid:
+                by_id[iid] = e
+    return out
+
+
+def claude_entries(recs):
+    out, by_id = [], {}
+    partial = {}                    # text and thinking still being written, by block index
+    for rec in recs:
+        ev, ts = rec.get("event") or {}, rec.get("ts")
+        t = ev.get("type")
+        content = (ev.get("message") or {}).get("content")
+        if t == "stream_event":
+            se = ev.get("event") or {}
+            st, idx = se.get("type"), se.get("index")
+            if st == "message_start":
+                partial = {}
+            elif st == "content_block_start":
+                cb = se.get("content_block") or {}
+                if cb.get("type") in ("text", "thinking"):
+                    partial[idx] = dict(ts=ts, kind="message" if cb["type"] == "text" else "thinking",
+                                        text=cb.get("text") or cb.get("thinking") or "", streaming=True)
+            elif st == "content_block_delta" and idx in partial:
+                d = se.get("delta") or {}
+                partial[idx]["text"] += d.get("text") or d.get("thinking") or ""
+            continue
+        if t == "assistant" and isinstance(content, list):
+            for b in content:           # the finished block replaces its streamed copy
+                want = {"text": "message", "thinking": "thinking"}.get(b.get("type"))
+                for i in sorted(partial):
+                    if partial[i]["kind"] == want:
+                        del partial[i]
+                        break
+        if t == "result":
+            partial = {}
+        if t == "assistant" and isinstance(content, list):
+            for b in content:
+                bt = b.get("type")
+                if bt == "text" and b.get("text", "").strip():
+                    out.append(dict(ts=ts, kind="message", text=b["text"].strip()))
+                elif bt == "thinking" and b.get("thinking", "").strip():
+                    out.append(dict(ts=ts, kind="thinking", text=b["thinking"].strip()))
+                elif bt == "tool_use":
+                    inp = b.get("input") or {}
+                    if b.get("name") == "Bash":
+                        e = dict(kind="command", command=inp.get("command", ""), output="", exit_code=None, state="running")
+                    elif b.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                        e = dict(kind="edit", state="running",
+                                 changes=[dict(path=inp.get("file_path", ""), kind=b["name"].lower())])
+                    elif b.get("name") == "TodoWrite":
+                        e = dict(kind="todo", items=[dict(text=i.get("content", ""), done=i.get("status") == "completed")
+                                                     for i in inp.get("todos") or []])
+                    else:
+                        e = dict(kind="tool", name=b.get("name", ""), args=_short(inp, 1500), output="", state="running")
+                    e["ts"] = ts
+                    out.append(e)
+                    by_id[b.get("id")] = e
+        elif t == "user" and isinstance(content, list):
+            for b in content:
+                if b.get("type") == "tool_result" and b.get("tool_use_id") in by_id:
+                    e = by_id[b["tool_use_id"]]
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    e["ended"] = ts
+                    if e["kind"] != "todo":
+                        e["state"] = "failed" if b.get("is_error") else "done"
+                    if e["kind"] in ("command", "tool"):
+                        e["output"] = _short(c or "", 6000)
+        elif t == "result" and ev.get("is_error"):
+            out.append(dict(ts=ts, kind="error", text=str(ev.get("result") or ev.get("subtype"))))
+    return out + [partial[i] for i in sorted(partial) if partial[i]["text"].strip()]
+
+
+AGY_EDITS = ("write_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
+             "sed_file", "notebook_edit")
+
+
+def antigravity_entries(recs):
+    out, by_step = [], {}
+    for rec in recs:
+        ev, ts = rec.get("event") or {}, rec.get("ts")
+        k = ev.get("event")
+        if k == "result":
+            r = ev.get("result") or {}
+            for e in out:
+                e.pop("streaming", None)
+            if r.get("status") not in (None, "SUCCESS"):
+                out.append(dict(ts=ts, kind="error", text=str(r.get("error") or r.get("status"))))
+            continue
+        if k != "step_update":
+            continue
+        su = ev.get("step_update") or {}
+        i, typ = su.get("step_index"), su.get("step_type")
+        over = su.get("state") in ("DONE", "ERROR")
+        e = by_step.get(i)
+        if typ == "tool":
+            info = su.get("tool_info") or {}
+            name, par = su.get("tool_name") or info.get("name") or "tool", info.get("parameters") or {}
+            if e is None:
+                if name == "run_command":
+                    e = dict(kind="command", command=par.get("CommandLine", ""), output="", exit_code=None, state="running")
+                elif name in AGY_EDITS:
+                    path = par.get("Path") or par.get("TargetFile") or par.get("AbsolutePath") or ""
+                    e = dict(kind="edit", state="running", changes=[dict(path=path, kind=name)])
+                elif name == "search_web":
+                    e = dict(kind="search", text=str(par.get("query") or par.get("Query") or ""))
+                else:
+                    if name == "call_mcp_tool":
+                        name = ".".join(str(x) for x in (par.get("ServerName"), par.get("ToolName")) if x) or name
+                    e = dict(kind="tool", name=name, args=_short(par, 1500), output="", state="running")
+                e["ts"] = ts
+                by_step[i] = e
+                out.append(e)
+            if over:
+                e["ended"] = ts
+                err = (info.get("error") or {}).get("message") if isinstance(info.get("error"), dict) else info.get("error")
+                text = str(info.get("output") or "")
+                if e["kind"] == "command":
+                    m = re.search(r"exited with code (-?\d+)", text)
+                    code = int(m.group(1)) if m else None
+                    body = text.split("Command output:\n", 1)[-1]
+                    e.update(output=_short(str(err or body).rstrip(), 6000), exit_code=code,
+                             state="failed" if err or code not in (0, None) else "done")
+                elif e["kind"] == "tool":
+                    e.update(output=_short(str(err or text), 3000), state="failed" if err else "done")
+                elif e["kind"] == "edit":
+                    e["state"] = "failed" if err else "done"
+        elif typ in ("agent_response", "thinking", "planner_response"):
+            if e is None:
+                e = dict(ts=ts, kind="thinking" if typ == "thinking" else "message", text="", streaming=True)
+                by_step[i] = e
+                out.append(e)
+            e["text"] += su.get("text_delta") or su.get("thinking_delta") or ""
+            if over:
+                e.pop("streaming", None)
+    return [e for e in out if e["kind"] not in ("message", "thinking") or e["text"].strip()]
+
+
+def turn_entries(events_path, backend):
+    recs = []
+    for line in read_text(events_path).splitlines():
+        try:
+            recs.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    entries = {"codex": codex_entries, "antigravity": antigravity_entries}.get(backend, claude_entries)(recs)
+    for e in entries:
+        if e.get("output") and "@@TEAM:" in e["output"]:
+            e["output"] = MARK_RE.sub("(passed on by the team tool)", e["output"])
+    return entries
+
+
+# Pictures an agent mentions: `in backticks`, in a Markdown link, or as a bare path.
+_IMG = r"\.(?:png|jpe?g|gif|webp|bmp|svg)"
+IMG_RE = re.compile(rf"`([^`\n]+?{_IMG})`|\(<([^>\n]+?{_IMG})>\)|\(([^()\s]+?{_IMG})\)"
+                    rf"|((?:[A-Za-z]:[\\/]|[\\/.~\w])[^\s`\"'<>()|*?]*{_IMG})", re.I)
+
+
+def _inside(p, root):
+    try:
+        root = str(Path(root).resolve()).lower()
+        return os.path.commonpath([str(p).lower(), root]) == root
+    except (ValueError, OSError):
+        return False
+
+
+def image_ok(a, path):
+    """A picture the dashboard may show: an image file inside a folder the agent works in."""
+    try:
+        p = Path(path)
+        p = (p if p.is_absolute() else Path(a["cwd"]) / p).resolve()
+    except OSError:
+        return None
+    if p.suffix.lower() not in IMAGE_EXT or not p.is_file():
+        return None
+    roots = [a["cwd"], project_info().get("root") or a["cwd"], agent_dir(a["name"])] + list(a.get("add_dirs") or [])
+    return p if any(_inside(p, r) for r in roots) else None
+
+
+def find_images(text, a, limit=12):
+    found = []
+    for m in IMG_RE.finditer(text or ""):
+        p = image_ok(a, next(g for g in m.groups() if g))
+        if p and str(p) not in found:
+            found.append(str(p))
+            if len(found) >= limit:
+                break
+    return found
+
+
+def agent_events(name):
+    """What the agent sent out during its turns: questions, notes and messages to teammates."""
+    d = agent_dir(name) / "out"
+    evs = []
+    for f in list(d.glob("*.json")) + list((d / "read").glob("*.json")):
+        ev = read_json(f)
+        if ev and ev.get("kind") in ("question", "note", "tell", "spec", "dag"):
+            evs.append(ev)
+    return sorted(evs, key=lambda e: e["ts"])
+
+
+def transcript(name, turn=None, last=None):
+    a = load_agent(name)
+    tdir = agent_dir(name) / "turns"
+    metas = sorted(tdir.glob("*.meta.json"))
+    if last:
+        metas = metas[-last:]
+    turns = []
+    for mp in metas:
+        meta = read_json(mp) or {}
+        if turn and meta.get("turn") != turn:
+            continue
+        stem = mp.name[:-len(".meta.json")]
+        meta["entries"] = turn_entries(tdir / f"{stem}.events.jsonl", meta.get("backend") or a.get("backend", "codex"))
+        for e in meta["entries"]:
+            if e["kind"] == "message":
+                pics = find_images(e.get("text"), a)
+            elif e["kind"] == "edit":
+                pics = [str(p) for p in (image_ok(a, c["path"]) for c in e.get("changes") or []) if p]
+            else:
+                pics = []
+            if pics:
+                e["images"] = pics
+        if meta.get("fresh_thread"):
+            meta["full_prompt"] = read_text(tdir / f"{stem}.prompt.md")
+        meta.setdefault("status", "running")
+        turns.append(meta)
+    answers = agent_dir(name) / "answers"
+    for ev in agent_events(name):
+        home = None
+        for t in turns:
+            if ev["ts"] >= t["started"] - 1:
+                home = t
+        if home is None:
+            continue
+        if ev["kind"] == "question":
+            e = dict(kind="ask", qid=ev["qid"], text=ev["text"],
+                     answer=(read_json(answers / f"{ev['qid']}.json") or {}).get("text"))
+        elif ev["kind"] == "note":
+            e = dict(kind="note", text=ev["text"])
+        elif ev["kind"] in ("spec", "dag"):
+            e = dict(kind="note", text=ev.get("text") or "", about=ev["kind"])
+        else:
+            e = dict(kind="tell", to=ev.get("to"), text=ev.get("text"), delivered=bool(ev.get("delivered")),
+                     error=ev.get("error"))
+        e["ts"] = ev["ts"]
+        home["entries"].append(e)
+    for t in turns:
+        t["entries"].sort(key=lambda e: e.get("ts") or 0)
+    return turns
+
+
+def entry_text(e, verbose=False):
+    k = e["kind"]
+    if k == "ask":
+        return f"asked the lead {e.get('qid')}: {e.get('text', '')}"
+    if k == "tell":
+        return f"to {e.get('to')}: {e.get('text', '')}"
+    if k == "command":
+        o = e.get("output") or ""
+        return f"$ {e['command']}   [{e['state']}, exit {e.get('exit_code')}]" + \
+               ("\n" + (o if verbose else o[-600:]) if o else "")
+    if k == "edit":
+        return ", ".join(f"{c['kind']} {c['path']}" for c in e.get("changes") or [])
+    if k == "todo":
+        return "\n".join(("[x] " if i["done"] else "[ ] ") + i["text"] for i in e.get("items") or [])
+    if k == "tool":
+        return f"{e.get('name')} {e.get('args', '')}" + (f"\n{e['output'][-600:]}" if e.get("output") else "")
+    return e.get("text", "")
+
+
+def cmd_log(args):
+    turns = transcript(args.name, args.turn)
+    if not args.turn and not args.all:
+        turns = turns[-2:]
+    for t in turns:
+        print(f"===== turn {t['turn']} · {stamp(t.get('started'))} · {t.get('status')}"
+              f" · {fmt_usage(t.get('usage'))}")
+        for m in t.get("messages") or []:
+            who = f"lead (answer to {m['qid']})" if m.get("qid") else m.get("sender") or "lead"
+            who += f" [+{len(m['context'])} context]" if m.get("context") else ""
+            who += f" [+{len(m['images'])} image(s)]" if m.get("images") else ""
+            print(f"\n>> {who}:\n{indent(m['text'])}")
+        for e in t["entries"]:
+            if e["kind"] == "thinking" and not args.verbose:
+                continue
+            print(f"\n[{time.strftime('%H:%M:%S', time.localtime(e['ts']))}] {e['kind']}:\n"
+                  f"{indent(entry_text(e, args.verbose))}")
+        print()
+
+
+def cmd_last(args):
+    load_agent(args.name)
+    files = sorted((agent_dir(args.name) / "turns").glob("*.last.md"))
+    print(read_text(files[-1]) if files else "(no finished turn yet)")
+
+
+def cmd_stop(args):
+    load_agent(args.name)
+    adir = agent_dir(args.name)
+    t = active_turn(args.name)
+    (adir / "stop.flag").write_text(stamp(), encoding="utf-8")
+    if t:
+        kill_tree(t["pid"])
+        print(f"stopped turn {t['turn']} of {args.name}")
+    else:
+        print(f"{args.name} has no running turn")
+
+
+def need_idle(name):
+    if runner_pid(name):
+        die(f"{name} is working; wait for the turn or run: team stop {name}")
+
+
+def cmd_reset(args):
+    a = load_agent(args.name)
+    need_idle(args.name)
+    if a.get("thread_id"):
+        a.setdefault("past_threads", []).append(a["thread_id"])
+    a["thread_id"] = None
+    save_agent(a)
+    print(f"{args.name}: the next message starts a fresh thread (memory file kept)")
+
+
+def cmd_set(args):
+    """Change how an agent runs. It keeps its thread; the change applies from its next turn."""
+    a = load_agent(args.name)
+    was = (model_label(a), a.get("effort"))
+    for k in ("model", "effort", "sandbox", "role", "group", "turn_timeout"):
+        v = getattr(args, k, None)
+        if v is not None:
+            a[k] = v
+    if getattr(args, "cwd", None):
+        p = Path(args.cwd).resolve()
+        if not p.is_dir():
+            die(f"no such directory: {p}")
+        a["cwd"] = str(p)
+    if getattr(args, "network", None):
+        a["network"] = args.network == "on"
+    now = (model_label(a), a.get("effort"))
+    if now != was:                   # shown in the agent's chat as "model switched"
+        a.setdefault("model_changes", []).append(
+            dict(ts=time.time(), model_from=was[0], model_to=now[0], effort_from=was[1], effort_to=now[1]))
+    save_agent(a)
+    print(json.dumps({k: a.get(k) for k in ("name", "role", "group", "backend", "model", "effort", "sandbox",
+                                           "network", "cwd", "turn_timeout")}, indent=2))
+    if active_turn(args.name):
+        print("(a turn is running: the change applies from the next turn)")
+
+
+def cmd_memory(args):
+    load_agent(args.name)
+    mem = agent_dir(args.name) / "memory.md"
+    if args.add:
+        with open(mem, "a", encoding="utf-8") as f:
+            f.write(f"- {args.add.strip()} (lead, {stamp()[:10]})\n")
+    print(read_text(mem) or "(empty)")
+
+
+def cmd_rm(args):
+    load_agent(args.name)
+    need_idle(args.name)
+    arch = PROJECTS / PROJECT / "archive"
+    arch.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(agent_dir(args.name)), str(arch / f"{args.name}-{time.strftime('%Y%m%d-%H%M%S')}"))
+    print(f"archived {args.name} under {arch}")
+
+
+# ---------------------------------------------------------- agent commands
+
+def cmd_ask(args):
+    name = me(args)
+    text = text_arg(args)
+    qid = f"Q{len(questions(name)) + 1}"
+    agent_emit(name, "question", qid=qid, text=text)
+    print(f"{qid} recorded. The lead will answer in this thread; carry on with work that does not depend on it.")
+    if args.wait:
+        ans = agent_dir(name) / "answers" / f"{qid}.json"
+        deadline = time.time() + args.wait
+        while time.time() < deadline:
+            a = read_json(ans)
+            if a:
+                (ans.parent / f"{qid}.consumed").write_text(stamp(), encoding="utf-8")
+                print(f"\nAnswer to {qid}:\n{a['text']}")
+                return
+            time.sleep(1)
+        print(f"No answer within {args.wait}s; it will arrive as a later message.")
+
+
+def cmd_note(args):
+    name = me(args)
+    agent_emit(name, "note", text=text_arg(args))
+    print("noted")
+
+
+def cmd_remember(args):
+    name = me(args)
+    text = text_arg(args)
+    try:
+        with open(agent_dir(name) / "memory.md", "a", encoding="utf-8") as f:
+            f.write(f"- {text} ({stamp()[:10]})\n")
+    except OSError:                  # read-only sandbox: the runner writes it
+        import base64
+        import uuid
+        payload = dict(kind="remember", id=uuid.uuid4().hex, data=dict(text=text))
+        print("@@TEAM:" + base64.b64encode(json.dumps(payload).encode()).decode() + "@@")
+    print("saved to your memory file")
+
+
+def cmd_tell(args):
+    """Agent to agent: a message for a teammate, which wakes it if it is idle."""
+    name = me(args)
+    to = args.to
+    if to == name:
+        die("that is you; pick a teammate (team agents)")
+    if not (agent_dir(to) / "agent.json").exists():
+        die(f"no teammate named {to!r}. Team: " + ", ".join(a["name"] for a in all_agents() if a["name"] != name))
+    text = text_arg(args)
+    cap = int(project_info().get("max_tells_per_hour", 30))
+    recent = [e for e in agent_events(name) if e["kind"] == "tell" and e["ts"] > time.time() - 3600]
+    if len(recent) >= cap:
+        die(f"you have sent {len(recent)} messages to teammates in the last hour (limit {cap}). "
+            "Put this in your report to the lead instead.")
+    agent_emit(name, "tell", to=to, text=text)
+    print(f"sent to {to}. It is woken if idle; a reply, if any, arrives here as a later message.")
+
+
+def cmd_agents(args):
+    name = getattr(args, "as_agent", None) or os.environ.get("TEAM_AGENT")
+    for a in all_agents():
+        you = "  (you)" if a["name"] == name else ""
+        print(f"{a['name']:<20} {state_of(a)[0]:<9} {a.get('role') or ''}{you}")
+
+
+def cmd_whoami(args):
+    a = load_agent(me(args))
+    print(json.dumps({k: a.get(k) for k in ("name", "role", "backend", "cwd", "sandbox", "turns")}, indent=2))
+
+
+# ------------------------------------------------------------------- specs
+# OpenSpec: the project's openspec/ folder holds the specs (what the system does) and the
+# changes proposed to them. Those files are the source of truth and any OpenSpec tool may edit
+# them. This tool reads them, and keeps beside them (in its own state, never in the repository)
+# where each change is on the board, who has it, and how it got there.
+
+def spec_root():
+    p = project_info()
+    return Path(p.get("root") or ".") / (p.get("openspec_dir") or "openspec")
+
+
+def _no_comments(t):
+    return re.sub(r"<!--.*?-->", "", t or "", flags=re.S)
+
+
+def md_section(text, title):
+    """The body under `## title`, up to the next `## ` heading."""
+    m = re.search(rf"^##\s+{re.escape(title)}\s*$(.*?)(?=^##\s|\Z)", text or "", flags=re.M | re.S | re.I)
+    return _no_comments(m.group(1)).strip() if m else ""
+
+
+def parse_requirements(text):
+    """`### Requirement:` blocks with their `#### Scenario:` blocks."""
+    out = []
+    for chunk in re.split(r"^###\s+Requirement:\s*", text or "", flags=re.M)[1:]:
+        chunk = re.split(r"^##\s", chunk, maxsplit=1, flags=re.M)[0]
+        head, _, rest = chunk.partition("\n")
+        bits = re.split(r"^####\s+Scenario:\s*", rest, flags=re.M)
+        scenarios = []
+        for s in bits[1:]:
+            n, _, body = s.partition("\n")
+            steps = [re.sub(r"^[-*]\s+", "", l.strip()) for l in _no_comments(body).splitlines() if l.strip()]
+            scenarios.append(dict(name=n.strip(), steps=steps))
+        out.append(dict(name=head.strip(), text=_no_comments(bits[0]).strip(), scenarios=scenarios))
+    return out
+
+
+def parse_delta(text):
+    """A change's delta for one capability: the requirements it adds, changes, removes or renames."""
+    ops = []
+    bits = re.split(r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\s*$", text or "", flags=re.M | re.I)
+    for op, body in zip(bits[1::2], bits[2::2]):
+        body = re.split(r"^##\s", body, maxsplit=1, flags=re.M)[0]
+        op = op.upper()
+        if op == "RENAMED":
+            pairs = re.findall(r"FROM:\s*`?(?:#+\s*Requirement:\s*)?(.+?)`?\s*\n\s*[-*]?\s*TO:\s*`?(?:#+\s*Requirement:\s*)?(.+?)`?\s*$",
+                               _no_comments(body), flags=re.M)
+            reqs = [dict(name=f"{a} -> {b}", text="", scenarios=[]) for a, b in pairs]
+        else:
+            reqs = parse_requirements(body)
+        ops.append(dict(op=op, requirements=reqs))
+    return dict(purpose=md_section(text, "Purpose"), ops=ops)
+
+
+TASK_RE = re.compile(r"^(\s*)[-*]\s+\[( |x|X)\]\s+(.*)$")
+
+
+def parse_tasks(text):
+    """tasks.md: `## group` headings and `- [ ] 1.2 text` lines. Each task keeps its line number."""
+    groups, cur, count = [], None, 0
+    for i, line in enumerate((text or "").splitlines()):
+        h = re.match(r"^##\s+(.*)$", line)
+        if h:
+            cur = dict(title=_no_comments(h.group(1)).strip(), tasks=[])
+            groups.append(cur)
+            continue
+        m = TASK_RE.match(line)
+        if not m:
+            continue
+        if cur is None:
+            cur = dict(title="", tasks=[])
+            groups.append(cur)
+        count += 1
+        body = _no_comments(m.group(3)).strip()
+        num = re.match(r"^(\d+(?:\.\d+)*)\.?\s+(.*)$", body)
+        cur["tasks"].append(dict(id=num.group(1) if num else str(count), text=num.group(2) if num else body,
+                                 done=m.group(2) != " ", line=i, depth=len(m.group(1).expandtabs(2)) // 2))
+    groups = [g for g in groups if g["tasks"]]
+    flat = [t for g in groups for t in g["tasks"]]
+    return dict(groups=groups, total=len(flat), done=sum(1 for t in flat if t["done"]))
+
+
+def spec_state_path(cid):
+    return PROJECTS / PROJECT / "specs" / f"{cid}.json"
+
+
+def change_base(name):
+    """An archived change's folder is dated: 2026-12-01-add-login."""
+    return re.sub(r"^\d{4}-\d{2}-\d{2}-", "", name)
+
+
+def _newest(d):
+    newest = 0
+    for root, _, files in os.walk(d):
+        for f in files:
+            try:
+                newest = max(newest, os.stat(os.path.join(root, f)).st_mtime)
+            except OSError:
+                pass
+    return newest
+
+
+def read_change(d, archived=False, full=False):
+    cid = d.name
+    base = change_base(cid) if archived else cid
+    proposal, design, tasks_md = (read_text(d / n) for n in ("proposal.md", "design.md", "tasks.md"))
+    meta = read_text(d / ".openspec.yaml")
+    tasks = parse_tasks(tasks_md)
+    deltas, sd = [], d / "specs"
+    if sd.is_dir():
+        for f in sorted(sd.rglob("spec.md")):
+            pd = parse_delta(read_text(f))
+            item = dict(capability=f.parent.relative_to(sd).as_posix(),
+                        counts={o["op"].lower(): len(o["requirements"]) for o in pd["ops"]})
+            if full:
+                item.update(purpose=pd["purpose"], ops=pd["ops"], text=read_text(f))
+            deltas.append(item)
+    state_file = spec_state_path(base)
+    st = read_json(state_file, {}) or {}
+    skip = bool(re.search(r"^skip_specs:\s*true", meta, re.M))
+    if archived:
+        stage, source = "done", "archived"
+    elif st.get("stage") in STAGE_IDS:
+        stage, source = st["stage"], "set"
+    elif tasks["total"] and tasks["done"] >= tasks["total"]:
+        stage, source = "in_review", "tasks"
+    else:
+        stage, source = ("in_progress" if tasks["done"] else "backlog"), "tasks"
+    h1 = re.search(r"^#\s+(.+)$", _no_comments(proposal), re.M)
+    title = re.sub(r"^(change|proposal)\s*:\s*", "", h1.group(1).strip(), flags=re.I) if h1 else ""
+    if not title or title.lower() in ("proposal", "change proposal"):
+        title = base.replace("-", " ").capitalize()
+    created = re.search(r"^created:\s*(\S+)", meta, re.M)
+    try:
+        touched = max(_newest(d), state_file.stat().st_mtime if state_file.exists() else 0)
+    except OSError:
+        touched = _newest(d)
+    out = dict(id=cid, name=base, title=title, why=md_section(proposal, "Why")[:700], archived=archived,
+               stage=stage, stage_source=source, skip_specs=skip,
+               draft=not (proposal.strip() and tasks["total"] and (deltas or skip)),
+               has=dict(proposal=bool(proposal.strip()), design=bool(design.strip()),
+                        tasks=bool(tasks["total"]), specs=bool(deltas)),
+               tasks=dict(total=tasks["total"], done=tasks["done"]), deltas=deltas,
+               assignee=st.get("assignee") or "", created=created.group(1) if created else "", updated=touched)
+    if full:
+        out.update(proposal=proposal, design=design, tasks_md=tasks_md, task_groups=tasks["groups"],
+                   what=md_section(proposal, "What Changes"), impact=md_section(proposal, "Impact"),
+                   history=(st.get("history") or [])[-60:], path=str(d))
+    return out
+
+
+def read_spec(f, base, full=False):
+    text = read_text(f)
+    reqs = parse_requirements(text)
+    h1 = re.search(r"^#\s+(.+)$", _no_comments(text), re.M)
+    sid = f.parent.relative_to(base).as_posix()
+    try:
+        touched = f.stat().st_mtime
+    except OSError:
+        touched = 0
+    out = dict(id=sid, title=h1.group(1).strip() if h1 else sid, purpose=md_section(text, "Purpose")[:700],
+               requirements=len(reqs), scenarios=sum(len(r["scenarios"]) for r in reqs), updated=touched)
+    if full:
+        out.update(items=reqs, text=text, path=str(f))
+    return out
+
+
+def specs_overview():
+    """Everything the board shows: open and archived changes with their stage, and the specs."""
+    root = spec_root()
+    out = dict(initialized=root.is_dir(), root=str(root), cli=bool(shutil.which("openspec")),
+               stages=[dict(id=s, label=l) for s, l in STAGES], changes=[], specs=[])
+    if not root.is_dir():
+        return out
+    ch = root / "changes"
+    if ch.is_dir():
+        for d in sorted(ch.iterdir()):
+            if d.is_dir() and d.name != "archive":
+                out["changes"].append(read_change(d))
+        arch = ch / "archive"
+        if arch.is_dir():
+            for d in sorted((x for x in arch.iterdir() if x.is_dir()), key=lambda x: x.name, reverse=True)[:60]:
+                out["changes"].append(read_change(d, archived=True))
+    spec_workers(out["changes"])
+    base = root / "specs"
+    touching = {}
+    for c in out["changes"]:
+        if not c["archived"]:
+            for dl in c["deltas"]:
+                touching.setdefault(dl["capability"], []).append(c["id"])
+    if base.is_dir():
+        for f in sorted(base.rglob("spec.md")):
+            s = read_spec(f, base)
+            s["changes"] = touching.get(s["id"], [])
+            out["specs"].append(s)
+    return out
+
+
+def spec_workers(changes):
+    """Who is on each open change: the agent that has it, agents with work-graph tasks for it, and
+    agents that ticked its tasks or moved it. `active` means that agent is working on it this minute."""
+    team = {a["name"]: a for a in all_agents()}
+    turning = {n for n in team if active_turn(n)}
+    tasks = {}
+    for g in all_graphs():
+        for n in g["nodes"].values():
+            if n.get("spec") and n.get("agent"):
+                tasks.setdefault(n["spec"], {}).setdefault(n["agent"], []).append(
+                    dict(graph=g["id"], node=n["id"], title=n.get("title") or n["id"], state=node_state(g, n)))
+    for c in changes:
+        if c["archived"]:
+            c["workers"] = []
+            continue
+        st = read_json(spec_state_path(c["name"]), {}) or {}
+        who = {}
+        if c["assignee"]:
+            who[c["assignee"]] = dict(agent=c["assignee"], owner=True)
+        for name, ts in (tasks.get(c["id"]) or {}).items():
+            who.setdefault(name, dict(agent=name))["tasks"] = ts
+        for h in st.get("history") or []:
+            if h.get("by") in team and h["by"] not in RESERVED:
+                w = who.setdefault(h["by"], dict(agent=h["by"]))
+                w["touched"] = max(w.get("touched") or 0, h.get("ts") or 0)
+        for name, w in who.items():
+            running = [t for t in w.get("tasks") or [] if t["state"] == "running"]
+            w["known"] = name in team
+            w["backend"] = (team.get(name) or {}).get("backend") or ""
+            # At it now: it is in a turn, and that turn is one of this change's tasks, or it has no
+            # graph task for the change at all and owns it or touched it in the last quarter of an hour.
+            w["active"] = name in turning and bool(
+                running or (not w.get("tasks") and (w.get("owner") or time.time() - (w.get("touched") or 0) < 900)))
+        c["workers"] = sorted(who.values(), key=lambda w: (not w["active"], not w.get("owner"), w["agent"]))
+    return changes
+
+
+def _spec_id_ok(sid):
+    return bool(sid) and all(SPEC_ID_RE.match(x) for x in sid.split("/"))
+
+
+def spec_detail(kind, sid):
+    """One change or one spec in full, for the dashboard and for `team spec show`."""
+    root = spec_root()
+    if not _spec_id_ok(sid):
+        return None
+    if kind == "spec":
+        f = root / "specs" / sid / "spec.md"
+        return read_spec(f, root / "specs", full=True) if f.is_file() else None
+    if "/" in sid or sid == "archive":
+        return None
+    for d, arch in ((root / "changes" / sid, False), (root / "changes" / "archive" / sid, True)):
+        if d.is_dir():
+            return spec_workers([read_change(d, arch, full=True)])[0]
+    return None
+
+
+def specs_sig():
+    """Changes whenever a file under openspec/ or a change's place on the board changes."""
+    parts = []
+    for base in (spec_root(), PROJECTS / PROJECT / "specs"):
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
+            for f in files:
+                try:
+                    s = os.stat(os.path.join(root, f))
+                    parts.append((root, f, s.st_mtime_ns, s.st_size))
+                except OSError:
+                    pass
+    return hash(tuple(sorted(parts)))
+
+
+def spec_set(cid, note="", seen=None, **changes):
+    """Record where a change is on the board or who has it, with a line of history.
+    `seen` is history only: a move that happened by itself, such as a stage that followed the tasks."""
+    path = spec_state_path(cid)
+    with locked(path):
+        st = read_json(path, {}) or {}
+        entry = dict(ts=time.time(), by=actor(), note=note or "", **(seen or {}))
+        for k, v in changes.items():
+            entry[k] = v if v is not None else "auto"
+            if v is None:
+                st.pop(k, None)
+            else:
+                st[k] = v
+        st["history"] = (st.get("history") or [])[-200:] + [entry]
+        atomic_write(path, json.dumps(st, indent=2))
+    return st
+
+
+def open_change(cid):
+    d = spec_root() / "changes" / (cid or "")
+    if not cid or not SPEC_ID_RE.match(cid) or cid == "archive" or not d.is_dir():
+        die(f"no open change {cid!r} under {spec_root() / 'changes'} (see: team spec list)")
+    return d
+
+
+def tell_lead(kind, **data):
+    """An agent changed a spec or the work graph: it goes to the lead's inbox and on the feed."""
+    if ACTING == "owner":
+        emit_owner(kind, **data)
+        return
+    name = os.environ.get("TEAM_AGENT")
+    if name and (agent_dir(name) / "agent.json").exists():
+        agent_emit(name, kind, **data)
+
+
+def openspec_cli(*argv):
+    """Run the OpenSpec CLI in the project root if it is installed: (exit code, output) or None."""
+    exe = shutil.which("openspec")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, *argv], cwd=project_info()["root"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=180, stdin=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW, env=dict(os.environ, NO_COLOR="1", CI="1"))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, f"{type(e).__name__}: {e}"
+    return r.returncode, re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", (r.stdout + "\n" + r.stderr)).strip()
+
+
+def _steps(steps):
+    out = []
+    for s in steps or []:
+        s = re.sub(r"^[-*]\s+", "", str(s).strip())
+        out.append("- " + re.sub(r"^(WHEN|THEN|AND|GIVEN)\b", r"**\1**", s))
+    return out
+
+
+def delta_text(reqs, new_capability=True, purpose=""):
+    """A delta spec file from requirements given as data: [{name, text, scenarios: [{name, steps}], op}]."""
+    out = []
+    if new_capability:
+        out += ["## Purpose", "", purpose or "<!-- One or two sentences on what this capability is for. -->", ""]
+    for op in ("ADDED", "MODIFIED", "REMOVED"):
+        rs = [r for r in reqs if (r.get("op") or "ADDED").upper() == op]
+        if not rs:
+            continue
+        out += [f"## {op} Requirements", ""]
+        for r in rs:
+            out += [f"### Requirement: {r.get('name') or 'Unnamed'}", (r.get("text") or "").strip(), ""]
+            for s in r.get("scenarios") or []:
+                out += [f"#### Scenario: {s.get('name') or 'Scenario'}"] + _steps(s.get("steps")) + [""]
+    return "\n".join(out).rstrip() + "\n"
+
+
+def spec_scaffold(cid, title="", why="", what=(), capabilities=(), tasks=(), requirements=()):
+    """Create a change folder in the OpenSpec layout. Returns (folder, files written, what is still to write)."""
+    root = spec_root()
+    if not root.is_dir():
+        die(f"{root} does not exist yet (run: team spec init)")
+    if not cid or not re.match(r"^[a-z0-9][a-z0-9-]{0,60}$", cid) or cid == "archive":
+        die("change ids are kebab-case: lowercase letters, digits and dashes (for example add-login)")
+    d = root / "changes" / cid
+    if d.exists():
+        die(f"change {cid!r} already exists: {d}")
+    reqs = list(requirements or [])
+    caps = list(dict.fromkeys(list(capabilities or []) + [r["capability"] for r in reqs if r.get("capability")]))
+    for c in caps:
+        if not _spec_id_ok(c):
+            die(f"capability names are kebab-case paths such as user-auth or identity/user-auth, not {c!r}")
+    known = {c: (root / "specs" / c / "spec.md").is_file() for c in caps}
+    written, todo = [], []
+
+    def put(rel, text):
+        write_same_newlines(d / rel, text)
+        written.append(rel)
+    put(".openspec.yaml", f"schema: spec-driven\ncreated: {time.strftime('%Y-%m-%d')}\n"
+        + ("" if caps else "# skip_specs: true   # only when no requirement changes (refactor, tooling, docs)\n"))
+    new_caps = [c for c in caps if not known[c]] or None
+    old_caps = [c for c in caps if known[c]] or None
+    bullets = "\n".join(f"- {w}" for w in what) if what else "<!-- What will change. Mark breaking changes with **BREAKING**. -->"
+    put("proposal.md", "\n".join([
+        f"# {title or cid.replace('-', ' ').capitalize()}", "", "## Why", "",
+        why or "<!-- One or two sentences: the problem or opportunity, and why now. -->", "",
+        "## What Changes", "", bullets, "", "## Capabilities", "", "### New Capabilities",
+        "\n".join(f"- `{c}`: <!-- what it covers -->" for c in new_caps) if new_caps else "<!-- none -->", "",
+        "### Modified Capabilities",
+        "\n".join(f"- `{c}`: <!-- which requirements change -->" for c in old_caps) if old_caps else "<!-- none -->", "",
+        "## Impact", "", "<!-- Affected code, APIs, dependencies or systems. -->", ""]))
+    if tasks:
+        put("tasks.md", "# Tasks\n\n## 1. Implementation\n\n" + "".join(f"- [ ] 1.{i} {t}\n" for i, t in enumerate(tasks, 1)))
+    else:
+        todo.append("tasks.md (`## 1. Group` headings and `- [ ] 1.1 task` lines)")
+    for c in caps:
+        mine = [r for r in reqs if r.get("capability") == c or (not r.get("capability") and len(caps) == 1)]
+        if mine:
+            put(f"specs/{c}/spec.md", delta_text(mine, new_capability=not known[c]))
+        else:
+            todo.append(f"specs/{c}/spec.md (`## ADDED Requirements`, `### Requirement: name` with SHALL or MUST, "
+                        "`#### Scenario: name` with **WHEN** and **THEN** lines)")
+    if not caps:
+        todo.append("specs/<capability>/spec.md for every capability whose behaviour changes "
+                    "(or `skip_specs: true` in .openspec.yaml)")
+    return d, written, todo
+
+
+def spec_tick(cid, task_id, done=True):
+    """Tick or untick one task in a change's tasks.md, and let the board follow."""
+    d = open_change(cid)
+    f = d / "tasks.md"
+    text = read_text(f)
+    lines = text.split("\n")
+    tasks = [t for g in parse_tasks(text)["groups"] for t in g["tasks"]]
+    hit = [t for t in tasks if t["id"] == str(task_id).rstrip(".")]
+    if not hit:
+        die(f"{cid} has no task {task_id!r}. Its tasks: " + (", ".join(t["id"] for t in tasks) or "none (tasks.md is empty)"))
+    t = hit[0]
+    before = read_change(d)
+    lines[t["line"]] = re.sub(r"\[( |x|X)\]", "[x]" if done else "[ ]", lines[t["line"]], count=1)
+    write_same_newlines(f, "\n".join(lines))
+    now = read_change(d)
+    was, total, n = before["stage"], now["tasks"]["total"], now["tasks"]["done"]
+    note = f"task {t['id']} {'ticked' if done else 'unticked'} ({n}/{total})"
+    want = now["stage"]
+    if before["stage_source"] == "set" and was in ("backlog", "in_progress", "in_review"):
+        # Somebody placed it by hand: the ticks still carry it between these three stages.
+        want = "in_review" if total and n >= total else ("in_progress" if n else was)
+        if want != was:
+            spec_set(cid, note=note, stage=want)
+    elif want != was:                # it follows its tasks: only the history needs a line
+        spec_set(cid, note=note, seen=dict(stage=want))
+    if want != was and want == "in_review":
+        tell_lead("spec", change=cid, stage=want, text=f"All {total} tasks of {cid} are ticked: it is ready for review.")
+    return t, n, total, want
+
+
+def spec_problems(d):
+    """What is missing or malformed in a change, by the rules OpenSpec validates."""
+    c = read_change(d, full=True)
+    out = []
+    if not c["has"]["proposal"]:
+        out.append("proposal.md is missing or empty")
+    else:
+        for sec in ("Why", "What Changes"):
+            if not md_section(c["proposal"], sec):
+                out.append(f"proposal.md has no text under `## {sec}`")
+    if not c["has"]["tasks"]:
+        out.append("tasks.md has no `- [ ]` task lines")
+    if not c["deltas"] and not c["skip_specs"]:
+        out.append("no spec delta: write specs/<capability>/spec.md, or set `skip_specs: true` in .openspec.yaml "
+                   "when no requirement changes")
+    for dl in c["deltas"]:
+        where = f"specs/{dl['capability']}/spec.md"
+        if not dl["ops"]:
+            out.append(f"{where} has no `## ADDED|MODIFIED|REMOVED|RENAMED Requirements` section")
+        for op in dl["ops"]:
+            if not op["requirements"]:
+                out.append(f"{where}: `## {op['op']} Requirements` lists no `### Requirement:`")
+            if op["op"] not in ("ADDED", "MODIFIED"):
+                continue
+            for r in op["requirements"]:
+                if not re.search(r"\b(SHALL|MUST)\b", r["text"]):
+                    out.append(f"{where}: requirement {r['name']!r} should say SHALL or MUST")
+                if not r["scenarios"]:
+                    out.append(f"{where}: requirement {r['name']!r} has no `#### Scenario:` (four hashes)")
+                for s in r["scenarios"]:
+                    words = " ".join(s["steps"]).upper()
+                    if not (("WHEN" in words or "GIVEN" in words) and "THEN" in words):
+                        out.append(f"{where}: scenario {s['name']!r} needs a WHEN (or GIVEN) step and a THEN step")
+    return out
+
+
+def stage_label(s):
+    return dict(STAGES).get(s, s)
+
+
+def cmd_spec(args):
+    act, names = args.action, list(args.names or [])
+    root = spec_root()
+    if act == "init":
+        if root.is_dir():
+            print(f"already there: {root}")
+            return
+        if not project_info().get("openspec_dir"):
+            r = openspec_cli("init", "--tools", "none", "--no-animation", ".")
+            if r and r[0] == 0 and root.is_dir():
+                print(f"created {root} with the OpenSpec CLI")
+                return
+        for sub in ("specs", "changes/archive"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        write_same_newlines(root / "config.yaml", "schema: spec-driven\n")
+        print(f"created {root} (specs/, changes/, config.yaml)")
+        return
+    if act == "list":
+        o = specs_overview()
+        if args.json:
+            print(json.dumps(o, indent=2))
+            return
+        if not o["initialized"]:
+            print(f"no openspec/ folder in this project yet ({root}). Create it with: team spec init")
+            return
+        for sid, label in STAGES:
+            rows = [c for c in o["changes"] if c["stage"] == sid]
+            if sid == "done":
+                rows = rows[:8]
+            print(f"{label} ({sum(1 for c in o['changes'] if c['stage'] == sid)})")
+            for c in rows:
+                t = c["tasks"]
+                extra = (f"  @{c['assignee']}" if c["assignee"] else "") + ("  [draft: planning files missing]" if c["draft"] and not c["archived"] else "")
+                print(f"  {c['id']:<34} {t['done']}/{t['total']} tasks  {c['title'][:60]}{extra}")
+        print(f"Specs ({len(o['specs'])})")
+        for s in o["specs"]:
+            print(f"  {s['id']:<34} {s['requirements']} requirements, {s['scenarios']} scenarios"
+                  + (f"  (being changed by {', '.join(s['changes'])})" if s["changes"] else ""))
+        return
+    if act == "show":
+        if not names:
+            die("which one? team spec show ID (see: team spec list)")
+        kinds = [args.type] if args.type else ["change", "spec"]
+        hit = next(((k, x) for k in kinds for x in [spec_detail(k, names[0])] if x), None)
+        if not hit:
+            die(f"no change or spec named {names[0]!r} (see: team spec list)")
+        kind, x = hit
+        if args.json:
+            print(json.dumps(x, indent=2))
+        elif kind == "spec":
+            print(f"# Spec {x['id']} · {x['requirements']} requirements, {x['scenarios']} scenarios\n# {x['path']}\n\n{x['text']}")
+        else:
+            t = x["tasks"]
+            print(f"# Change {x['id']} · {stage_label(x['stage'])} · {t['done']}/{t['total']} tasks"
+                  + (f" · assigned to {x['assignee']}" if x["assignee"] else "") + f"\n# {x['path']}")
+            for label, body in (("proposal.md", x["proposal"]), ("tasks.md", x["tasks_md"]), ("design.md", x["design"])):
+                if body.strip():
+                    print(f"\n----- {label}\n{body.strip()}")
+            for dl in x["deltas"]:
+                print(f"\n----- specs/{dl['capability']}/spec.md\n{dl['text'].strip()}")
+            if x["draft"] and not x["archived"]:
+                print("\n(draft: " + "; ".join(spec_problems(Path(x["path"]))[:6]) + ")")
+        return
+    if act == "new":
+        if not names:
+            die("give the change an id: team spec new add-login --title ... --why ...")
+        d, written, todo = spec_scaffold(names[0], title=args.title or "", why=args.why or "", what=args.what or [],
+                                         capabilities=args.capability or [], tasks=args.task or [],
+                                         requirements=getattr(args, "requirements", None) or [])
+        if args.assign:
+            spec_set(names[0], note="created", assignee=args.assign)
+        print(f"created change {names[0]}: {d}\n  wrote: {', '.join(written)}")
+        if todo:
+            print("  still to write:\n" + "\n".join(f"    - {t}" for t in todo))
+        print(f"Check it with: team spec validate {names[0]}")
+        tell_lead("spec", change=names[0], stage="backlog", text=f"New change proposed: {names[0]}" + (f" ({args.title})" if args.title else ""))
+        return
+    if act == "task":
+        if len(names) < 2:
+            die("usage: team spec task CHANGE TASK_ID [--undo]   (task ids are in: team spec show CHANGE)")
+        for tid in names[1:]:
+            t, n, total, stage = spec_tick(names[0], tid, done=not args.undo)
+            print(f"{'unticked' if args.undo else 'ticked'} {t['id']} {t['text'][:70]} · {names[0]} is at {n}/{total}, {stage_label(stage)}")
+        return
+    if act == "stage":
+        if len(names) < 2 or names[1] not in STAGE_IDS + ("auto",):
+            die(f"usage: team spec stage CHANGE {'|'.join(STAGE_IDS)}|auto [--note TEXT]")
+        open_change(names[0])
+        spec_set(names[0], note=args.note or "", stage=None if names[1] == "auto" else names[1])
+        now = read_change(open_change(names[0]))
+        print(f"{names[0]} is now: {stage_label(now['stage'])}" + (" (follows its tasks)" if names[1] == "auto" else ""))
+        if names[1] == "done":
+            print(f"Merge it into the specs and close it with: team spec archive {names[0]}")
+        tell_lead("spec", change=names[0], stage=now["stage"],
+                  text=f"{names[0]} moved to {stage_label(now['stage'])}" + (f": {args.note}" if args.note else ""))
+        return
+    if act in ("assign", "claim"):
+        if not names or (act == "assign" and len(names) < 2):
+            die("usage: team spec assign CHANGE AGENT (or - to clear) | team spec claim CHANGE")
+        d = open_change(names[0])
+        who = me(args) if act == "claim" else names[1]
+        if who != "-" and not (agent_dir(who) / "agent.json").exists():
+            die(f"no agent named {who!r} (see: team list)")
+        changes = dict(assignee=None if who == "-" else who)
+        if act == "claim" and read_change(d)["stage"] == "backlog":
+            changes["stage"] = "in_progress"
+        spec_set(names[0], note=args.note or ("claimed" if act == "claim" else ""), **changes)
+        print(f"{names[0]}: " + ("nobody has it now" if who == "-" else f"{who} has it"))
+        if act == "claim":
+            tell_lead("spec", change=names[0], stage=read_change(d)["stage"], text=f"{who} took {names[0]}")
+        return
+    if act == "validate":
+        if not root.is_dir():
+            die(f"no openspec/ folder in this project yet ({root})")
+        dirs = [open_change(names[0])] if names else \
+            [d for d in sorted((root / "changes").iterdir()) if d.is_dir() and d.name != "archive"] if (root / "changes").is_dir() else []
+        bad = 0
+        for d in dirs:
+            probs = spec_problems(d)
+            bad += bool(probs)
+            print(f"{d.name}: " + ("ok" if not probs else f"{len(probs)} problem(s)"))
+            for x in probs:
+                print(f"  - {x}")
+        r = openspec_cli("validate", *(names[:1] or ["--changes"]), "--no-interactive") if dirs else None
+        if r:
+            print(f"\nopenspec validate (exit {r[0]}):\n{indent(r[1])}")
+            bad += r[0] != 0
+        if not dirs:
+            print("no open changes")
+        if bad:
+            sys.exit(1)
+        return
+    if act == "archive":
+        if not names:
+            die("usage: team spec archive CHANGE")
+        d = open_change(names[0])
+        c, probs = read_change(d), spec_problems(d)
+        left = c["tasks"]["total"] - c["tasks"]["done"]
+        if (left or probs) and not getattr(args, "force", False):
+            die(f"{names[0]} is not ready to archive: "
+                + "; ".join(([f"{left} task(s) not ticked"] if left else []) + probs[:4])
+                + ". Finish it, or archive it as it is with --force.")
+        r = openspec_cli("archive", names[0], "-y")
+        if r is None:
+            die("archiving merges the change into openspec/specs and needs the OpenSpec CLI: npm install -g @fission-ai/openspec")
+        print(r[1])
+        if r[0] != 0 or (root / "changes" / names[0]).is_dir():
+            die(f"openspec archive did not finish (exit {r[0]}); the change is still open")
+        spec_set(names[0], note="archived", stage=None)
+        tell_lead("spec", change=names[0], stage="done", text=f"{names[0]} was archived: its requirements are now in the specs")
+        return
+    die(f"unknown: team spec {act} (init, list, show, new, task, stage, assign, claim, validate, archive)")
+
+
+# ------------------------------------------------------------- work graphs
+# A work graph is a DAG of tasks: each names what it depends on, who does it and, optionally, the
+# spec change it implements. With autopilot on, a task is briefed to its agent the moment its
+# dependencies are done, and the end of that agent's turn moves the task on.
+
+SPAWN_KEYS = ("backend", "model", "effort", "sandbox", "role", "cwd", "network", "group", "worktree", "turn_timeout")
+
+
+def graph_path(gid):
+    return PROJECTS / PROJECT / "graphs" / f"{gid}.json"
+
+
+def all_graphs():
+    d = PROJECTS / PROJECT / "graphs"
+    return [g for g in (read_json(f) for f in sorted(d.glob("*.json"))) if g] if d.is_dir() else []
+
+
+def load_graph(gid):
+    if not NAME_RE.match(gid or ""):
+        die("work graph ids are lowercase letters, digits and dashes")
+    g = read_json(graph_path(gid))
+    if not g:
+        die(f"no work graph {gid!r} in project {PROJECT} (create it with: team dag new -g {gid} --title ...)")
+    return g
+
+
+def graph_edit(gid, fn):
+    """Change a graph under its lock. `fn` gets the graph and may die; what it returns is returned."""
+    path = graph_path(gid)
+    with locked(path):
+        g = load_graph(gid)
+        out = fn(g)
+        g["updated"] = time.time()
+        atomic_write(path, json.dumps(g, indent=2))
+    return out
+
+
+def node_state(g, n):
+    """A pending task is `ready` when everything it depends on is done, `waiting` until then."""
+    s = n.get("status") or "pending"
+    if s != "pending":
+        return s
+    deps = [g["nodes"].get(d) for d in n.get("deps") or []]
+    return "ready" if all(d and d.get("status") in ("done", "skipped") for d in deps) else "waiting"
+
+
+def node_log(n, what, note="", by=None):
+    n["history"] = (n.get("history") or [])[-60:] + [dict(ts=time.time(), by=by or actor(), status=what, note=note or "")]
+
+
+def graph_cycle(nodes):
+    """The tasks caught in a dependency cycle, or None."""
+    left = {i: sum(1 for d in n.get("deps") or [] if d in nodes) for i, n in nodes.items()}
+    users = {}
+    for i, n in nodes.items():
+        for d in n.get("deps") or []:
+            users.setdefault(d, []).append(i)
+    free = [i for i, k in left.items() if not k]
+    while free:
+        for u in users.get(free.pop(), []):
+            left[u] -= 1
+            if not left[u]:
+                free.append(u)
+    return sorted(i for i, k in left.items() if k) or None
+
+
+def graph_view(g, full=False):
+    nodes, counts = [], {}
+    for n in g["nodes"].values():
+        v = dict(n)
+        v["state"] = node_state(g, n)
+        # Its turn should be running, but its agent has no runner: the process died or was killed.
+        v["stalled"] = v["state"] == "running" and bool(n.get("agent")) and time.time() - (n.get("started") or 0) > 20 \
+            and not runner_pid(n["agent"])
+        counts[v["state"]] = counts.get(v["state"], 0) + 1
+        if not full:
+            v["result"] = (n.get("result") or "")[:2500]
+            v["history"] = (n.get("history") or [])[-12:]
+        nodes.append(v)
+    return dict(id=g["id"], title=g.get("title") or g["id"], created=g.get("created"), updated=g.get("updated"),
+                autopilot=bool(g.get("autopilot")), auto_accept=bool(g.get("auto_accept")), nodes=nodes,
+                counts=counts, total=len(nodes), done=counts.get("done", 0) + counts.get("skipped", 0))
+
+
+def graphs_sig():
+    d = PROJECTS / PROJECT / "graphs"
+    parts = []
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                if e.name.endswith(".json"):
+                    s = e.stat()
+                    parts.append((e.name, s.st_mtime_ns, s.st_size))
+    except OSError:
+        pass
+    return hash(tuple(sorted(parts)))
+
+
+def make_node(nid, title="", description="", deps=(), agent="", spawn=None, spec="", retries=0, artifacts=None):
+    if not NAME_RE.match(nid or ""):
+        die(f"task ids are lowercase letters, digits and dashes (max 31), not {nid!r}")
+    n = dict(id=nid, title=title or nid, description=description or "", deps=list(dict.fromkeys(deps or [])),
+             status="pending", agent=agent or "", spec=spec or "", created=time.time(), attempts=0)
+    sp = {k: v for k, v in (spawn or {}).items() if k in SPAWN_KEYS and v not in (None, "", [], False)}
+    if sp.get("backend") and sp["backend"] not in BACKENDS:
+        die(f"task {nid}: backends are {', '.join(BACKENDS)}")
+    if sp.get("sandbox") and sp["sandbox"] not in SANDBOXES:
+        die(f"task {nid}: sandboxes are {', '.join(SANDBOXES)}")
+    if sp:
+        n["spawn"] = sp
+    if retries:
+        n["retries"] = int(retries)
+    if artifacts:
+        n["artifacts"] = gather_artifacts(artifacts)
+    return n
+
+
+def graph_check(g):
+    for n in g["nodes"].values():
+        for d in n.get("deps") or []:
+            if d not in g["nodes"]:
+                die(f"task {n['id']} depends on {d!r}, which is not in the graph")
+            if d == n["id"]:
+                die(f"task {n['id']} cannot depend on itself")
+    loop = graph_cycle(g["nodes"])
+    if loop:
+        die("that would make a cycle between: " + ", ".join(loop))
+
+
+def graph_create(gid, title="", auto_accept=False, nodes=()):
+    if not NAME_RE.match(gid or ""):
+        die("work graph ids are lowercase letters, digits and dashes")
+    path = graph_path(gid)
+    with locked(path):
+        if path.exists():
+            die(f"work graph {gid!r} already exists (team dag show -g {gid})")
+        g = dict(id=gid, title=title or gid, created=time.time(), updated=time.time(), autopilot=False,
+                 auto_accept=bool(auto_accept), nodes={})
+        for x in nodes or []:
+            n = make_node(x.get("id"), x.get("title"), x.get("description") or x.get("desc"), x.get("deps"),
+                          x.get("agent"), x.get("spawn") or {k: x[k] for k in SPAWN_KEYS if k in x},
+                          x.get("spec"), x.get("retries") or 0, x.get("artifacts"))
+            if n["id"] in g["nodes"]:
+                die(f"two tasks are named {n['id']!r}")
+            node_log(n, "pending", "created")
+            g["nodes"][n["id"]] = n
+        graph_check(g)
+        atomic_write(path, json.dumps(g, indent=2))
+    return g
+
+
+def nodes_from_spec(cid):
+    """One task per group of a change's tasks.md, each after the one before."""
+    c = read_change(open_change(cid), full=True)
+    if not c["task_groups"]:
+        die(f"{cid} has no tasks yet (tasks.md)")
+    out, prev = [], None
+    for i, grp in enumerate(c["task_groups"], 1):
+        title = re.sub(r"^\d+(\.\d+)*\.?\s*", "", grp["title"]) or f"Part {i}"
+        body = "Tasks of this part (tick each when done: team spec task %s ID):\n" % cid + \
+            "\n".join(f"- {t['id']} {t['text']}" for t in grp["tasks"])
+        out.append(dict(id=f"{cid[:22].rstrip('-')}-{i}", title=title, description=body, deps=[prev] if prev else [], spec=cid))
+        prev = out[-1]["id"]
+    return out
+
+
+def node_brief(g, n):
+    lines = [f"Task `{n['id']}` of the work graph \"{g.get('title') or g['id']}\": {n['title']}", ""]
+    if n.get("description"):
+        lines += [n["description"].strip(), ""]
+    if n.get("spec"):
+        lines += [f"It implements the OpenSpec change `{n['spec']}`. Read it first (`team spec show {n['spec']}`) "
+                  f"and tick its tasks as you finish them (`team spec task {n['spec']} TASK_ID`).", ""]
+    back = [h for h in n.get("history") or [] if h.get("status") == "pending" and h.get("note") and h.get("by") in ("lead", "owner")]
+    if n.get("attempts", 0) > 1 and back:
+        lines += [f"This task was sent back by the {back[-1]['by']} with this note: {back[-1]['note']}", ""]
+    flag = "" if g["id"] == "main" else f" -g {g['id']}"
+    lines += ["Finishing this turn with your report completes the task: the report is recorded on it and the "
+              "tasks that depend on it start. If you cannot finish, say so plainly in the report and mark the "
+              f"task yourself: `team dag set {n['id']} --status blocked --note \"why\"{flag}`."]
+    return "\n".join(lines)
+
+
+def dag_advance(gid, only=None):
+    """Brief the agent of every task that is ready, in a graph whose autopilot is on.
+    With `only`, brief that one task now, whether autopilot is on or not."""
+    todo = []
+
+    def pick(g):
+        if not g.get("autopilot") and not only:
+            return
+        busy = set() if only else {n.get("agent") for n in g["nodes"].values() if n.get("status") == "running"}
+        for n in g["nodes"].values():
+            if only and n["id"] != only:
+                continue
+            if node_state(g, n) == "ready" and n.get("agent") and n["agent"] not in busy:
+                busy.add(n["agent"])        # one task at a time per agent; the next follows its report
+                n.update(status="running", started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
+                n.pop("error", None)
+                node_log(n, "running", f"briefed {n['agent']}", by=actor() if only else "autopilot")
+                todo.append(n["id"])
+    try:
+        graph_edit(gid, pick)
+    except (SystemExit, TimeoutError):
+        return []
+    g = load_graph(gid)
+    for nid in todo:
+        n = g["nodes"][nid]
+        context = [dict(label=f"Result of task {d} ({g['nodes'][d].get('title', d)})", text=g["nodes"][d]["result"])
+                   for d in n.get("deps") or [] if (g["nodes"].get(d) or {}).get("result")]
+        ref = dict(graph=gid, id=nid)
+        try:
+            if (agent_dir(n["agent"]) / "agent.json").exists():
+                enqueue(n["agent"], node_brief(g, n), context=context, node=ref, artifacts=n.get("artifacts"))
+                start_runner(n["agent"])
+            else:
+                sp = dict(n.get("spawn") or {})
+                if sp.get("worktree") is True:
+                    sp["worktree"] = ""
+                create_agent(n["agent"], node_brief(g, n), context=context, node=ref, artifacts=n.get("artifacts"), **sp)
+        except SystemExit as e:
+            why = getattr(e, "msg", "") or "could not brief the agent"
+
+            def fail(g2, nid=nid, why=why):
+                n2 = g2["nodes"].get(nid)
+                if n2:
+                    n2.update(status="failed", error=why, ended=time.time())
+                    node_log(n2, "failed", why, by="autopilot")
+            graph_edit(gid, fail)
+    return todo
+
+
+def dag_turn_done(gid, nid, agent, status, report, turn, error=""):
+    """The turn that worked on a task ended: record it, and start what that unblocks."""
+    res = {}
+
+    def fn(g):
+        n = g["nodes"].get(nid)
+        if not n:
+            return
+        n["turn"] = turn
+        if report and (n.get("status") == "running" or not n.get("result")):
+            n["result"] = report[:8000]
+        if n.get("status") != "running":         # the agent or the lead already moved it
+            return
+        n["ended"] = time.time()
+        if status == "ok":
+            n["status"] = "done" if g.get("auto_accept") else "review"
+            note = "turn finished" + ("" if g.get("auto_accept") else "; waiting for the lead's check")
+        elif status != "stopped" and n.get("attempts", 1) <= int(n.get("retries") or 0):
+            n["status"], note = "pending", f"turn {status}; retrying ({n.get('attempts', 1)} of {n.get('retries')} retries used)"
+        else:
+            n["status"], n["error"] = "failed", (error or f"the turn was {status}")[:1500]
+            note = n["error"]
+        node_log(n, n["status"], note, by=agent)
+        left = [x for x in g["nodes"].values() if x.get("status") not in ("done", "skipped")]
+        res.update(status=n["status"], title=n.get("title") or nid, left=len(left), total=len(g["nodes"]))
+    try:
+        graph_edit(gid, fn)
+    except (SystemExit, TimeoutError):
+        return
+    if res:
+        text = f"{res['title']}: {res['status']}" + (f". The whole graph is done ({res['total']} tasks)." if not res["left"] else "")
+        emit(agent, "dag", graph=gid, node=nid, status=res["status"], text=text)
+    dag_advance(gid)
+
+
+def dag_show_text(v):
+    lines = [f"{v['id']} · {v['title']} · {v['done']}/{v['total']} done · autopilot {'on' if v['autopilot'] else 'off'}"
+             + (" · finished turns count as done" if v["auto_accept"] else " · finished turns wait for the lead's check")]
+    order = ("running", "review", "ready", "failed", "blocked", "waiting", "done", "skipped")
+    for n in sorted(v["nodes"], key=lambda n: (order.index(n["state"]), n.get("created") or 0)):
+        deps = f"  after {', '.join(n['deps'])}" if n.get("deps") else ""
+        who = f"  @{n['agent']}" if n.get("agent") else ""
+        spec = f"  spec:{n['spec']}" if n.get("spec") else ""
+        lines.append(f"  {n['state']:<8} {n['id']:<26} {n['title'][:56]}{who}{deps}{spec}")
+    return "\n".join(lines)
+
+
+def cmd_dag(args):
+    act, names, gid = args.action, list(args.names or []), args.graph or "main"
+
+    def one(what="NODE"):
+        if not names:
+            die(f"usage: team dag {act} {what} [-g GRAPH]")
+        return names[0]
+
+    def after(text):
+        print(text)
+        started = dag_advance(gid)
+        if started:
+            print("autopilot briefed: " + ", ".join(started))
+
+    if act == "list":
+        gs = [graph_view(g) for g in all_graphs()]
+        if args.json:
+            print(json.dumps(gs, indent=2))
+        elif not gs:
+            print("no work graphs yet (team dag new --title ... , then team dag add NODE --title ...)")
+        for v in gs if not args.json else []:
+            c = v["counts"]
+            print(f"{v['id']:<20} {v['done']}/{v['total']} done  running {c.get('running', 0)}  ready {c.get('ready', 0)}  "
+                  f"review {c.get('review', 0)}  failed {c.get('failed', 0)}  autopilot {'on' if v['autopilot'] else 'off'}  {v['title']}")
+        return
+    if act == "new":
+        nodes, title = [], args.title
+        if args.file:
+            spec = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
+            nodes, title = spec.get("nodes") or [], title or spec.get("title")
+            if spec.get("auto_accept"):
+                args.auto_accept = True
+        if args.from_spec:
+            nodes, title = nodes + nodes_from_spec(args.from_spec), title or f"Change {args.from_spec}"
+        g = graph_create(gid, title or "", args.auto_accept, nodes)
+        print(f"work graph {gid} created with {len(g['nodes'])} task(s). Add tasks with: team dag add NODE --title ... "
+              f"[--dep NODE] [--agent NAME]; start it with: team dag start" + ("" if gid == "main" else f" -g {gid}"))
+        return
+    if act == "show":
+        g = load_graph(gid)
+        if names:
+            n = g["nodes"].get(names[0]) or die(f"no task {names[0]!r} in graph {gid}")
+            n = dict(n, state=node_state(g, n))
+            if args.json:
+                print(json.dumps(n, indent=2))
+                return
+            print(f"{n['id']} · {n['title']} · {n['state']}" + (f" · @{n['agent']}" if n.get("agent") else ""))
+            for k, label in (("deps", "after"), ("spec", "spec change"), ("description", "what"), ("error", "error"), ("result", "result")):
+                if n.get(k):
+                    v = ", ".join(n[k]) if isinstance(n[k], list) else n[k]
+                    print(f"{label}:\n{indent(v)}" if "\n" in str(v) else f"{label}: {v}")
+            for h in (n.get("history") or [])[-10:]:
+                print(f"  {stamp(h['ts'])} {h['by']}: {h['status']}" + (f" ({h['note']})" if h.get("note") else ""))
+            return
+        v = graph_view(g, full=True)
+        print(json.dumps(v, indent=2) if args.json else dag_show_text(v))
+        return
+    if act == "next":
+        me_ = os.environ.get("TEAM_AGENT") or getattr(args, "as_agent", None)
+        found = False
+        for g in ([load_graph(gid)] if args.graph else all_graphs()):
+            for n in g["nodes"].values():
+                s = node_state(g, n)
+                mine = not me_ or n.get("agent") in ("", None, me_)
+                if mine and (s == "ready" or (s == "running" and me_ and n.get("agent") == me_)):
+                    found = True
+                    print(f"{g['id']}/{n['id']:<24} {s:<8} {n['title'][:60]}" + (f"  @{n['agent']}" if n.get("agent") else "  (nobody has it)"))
+        if not found:
+            print("nothing is ready" + (" for you" if me_ else "") + " right now")
+        return
+    if act in ("start", "pause"):
+        graph_edit(gid, lambda g: g.update(autopilot=act == "start"))
+        if act == "pause":
+            print(f"autopilot of {gid} is off: running tasks finish, nothing new is briefed")
+            return
+        g = load_graph(gid)
+        loose = [n["id"] for n in g["nodes"].values() if not n.get("agent") and n.get("status") == "pending"]
+        after(f"autopilot of {gid} is on" + (f" (no agent named for: {', '.join(loose)}; set one with team dag set NODE --agent NAME)" if loose else ""))
+        return
+    if act == "add":
+        nid = one()
+        desc = Path(args.file).read_text(encoding="utf-8-sig").strip() if args.file else (args.desc or "")
+        if args.spec:
+            open_change(args.spec)
+        spawn = {k: getattr(args, k, None) for k in SPAWN_KEYS}
+
+        def fn(g):
+            if nid in g["nodes"]:
+                die(f"graph {gid} already has a task {nid!r}")
+            n = make_node(nid, args.title, desc, args.dep, args.agent, spawn, args.spec, args.retries or 0,
+                          getattr(args, "artifact", None))
+            node_log(n, "pending", "created")
+            g["nodes"][nid] = n
+            graph_check(g)
+        if not graph_path(gid).exists():
+            graph_create(gid)
+        graph_edit(gid, fn)
+        after(f"added {nid} to {gid}" + (f" (after {', '.join(args.dep)})" if args.dep else ""))
+        return
+    if act in ("link", "unlink"):
+        if len(names) < 2:
+            die(f"usage: team dag {act} FROM TO   (TO depends on FROM)")
+        a, b = names[0], names[1]
+
+        def fn(g):
+            for x in (a, b):
+                if x not in g["nodes"]:
+                    die(f"no task {x!r} in graph {gid}")
+            deps = g["nodes"][b].setdefault("deps", [])
+            if act == "link" and a not in deps:
+                deps.append(a)
+            if act == "unlink" and a in deps:
+                deps.remove(a)
+            graph_check(g)
+        graph_edit(gid, fn)
+        after(f"{b} now {'depends on' if act == 'link' else 'no longer depends on'} {a}")
+        return
+    if act == "rm":
+        nid = one()
+
+        def fn(g):
+            if nid not in g["nodes"]:
+                die(f"no task {nid!r} in graph {gid}")
+            if g["nodes"][nid].get("status") == "running":
+                die(f"{nid} is running; stop its agent first (team stop {g['nodes'][nid].get('agent')})")
+            del g["nodes"][nid]
+            for n in g["nodes"].values():
+                if nid in (n.get("deps") or []):
+                    n["deps"].remove(nid)
+        graph_edit(gid, fn)
+        after(f"removed {nid} from {gid}")
+        return
+    if act in ("set", "done", "retry", "skip", "claim"):
+        nid = one()
+        status = {"done": "done", "retry": "pending", "skip": "skipped", "claim": "running"}.get(act, args.status)
+        if status and status not in NODE_STATUS:
+            die(f"a task's status is one of: {', '.join(NODE_STATUS)}")
+        who = me(args) if act == "claim" else None
+        if args.agent and not NAME_RE.match(args.agent):
+            die("agent names are lowercase letters, digits and dashes")
+        res = {}
+
+        def fn(g):
+            n = g["nodes"].get(nid) or die(f"no task {nid!r} in graph {gid} (team dag show{'' if gid == 'main' else ' -g ' + gid})")
+            if act == "claim":
+                s = node_state(g, n)
+                if s != "ready":
+                    die(f"{nid} is {s}, not ready" + (f" (it waits for {', '.join(n.get('deps') or [])})" if s == "waiting" else ""))
+                if n.get("agent") and n["agent"] != who:
+                    die(f"{nid} belongs to {n['agent']}")
+                n["agent"] = who
+            for k in ("title", "agent", "result", "spec"):
+                if getattr(args, k, None) is not None:
+                    n[k] = getattr(args, k)
+            if args.desc is not None:
+                n["description"] = args.desc
+            if args.retries is not None:
+                n["retries"] = args.retries
+            if status and status != n.get("status"):
+                n["status"] = status
+                if status == "running":
+                    n.update(started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
+                elif status == "pending":
+                    n.update(started=None, ended=None)
+                    n.pop("error", None)
+                else:
+                    n["ended"] = time.time()
+                if status == "failed" and args.note:
+                    n["error"] = args.note
+                node_log(n, status, args.note or "")
+            elif args.note:
+                node_log(n, n.get("status") or "pending", args.note)
+            res.update(state=node_state(g, n), title=n.get("title") or nid)
+        graph_edit(gid, fn)
+        if status:
+            tell_lead("dag", graph=gid, node=nid, status=res["state"],
+                      text=f"{res['title']}: {res['state']}" + (f" ({args.note})" if args.note else ""))
+        after(f"{nid} is {res['state']}")
+        return
+    die(f"unknown: team dag {act} (new, add, link, unlink, rm, set, done, retry, skip, claim, show, list, next, start, pause)")
+
+
+def cmd_status(args):
+    """One screen for the lead: who is doing what, what waits on it, where the specs and graphs stand."""
+    p = project_info()
+    ags = all_agents()
+    states = {}
+    for a in ags:
+        s = state_of(a)[0]
+        states[s] = states.get(s, 0) + 1
+    words = dict(running="working", starting="starting", waiting="waiting on you", pending="message pending",
+                 failed="failed", stopped="stopped", idle="idle")
+    print(f"{p.get('name', PROJECT)} · {p.get('root', '')}")
+    print(f"Agents: {len(ags)}" + "".join(f" · {n} {words.get(s, s)}" for s, n in sorted(states.items(), key=lambda x: -x[1])))
+    for a in ags:
+        for q, ev in sorted(open_questions(a["name"]).items()):
+            print(f"  question {a['name']} {q}: {ev['text'][:110]}")
+    o = specs_overview()
+    if o["initialized"]:
+        print("Specs: " + " · ".join(f"{label} {sum(1 for c in o['changes'] if c['stage'] == sid)}" for sid, label in STAGES)
+              + f" · {len(o['specs'])} specs")
+    for g in all_graphs():
+        v = graph_view(g)
+        c = v["counts"]
+        print(f"Graph {v['id']}: {v['done']}/{v['total']} done · running {c.get('running', 0)} · ready {c.get('ready', 0)} · "
+              f"review {c.get('review', 0)} · failed {c.get('failed', 0)} · autopilot {'on' if v['autopilot'] else 'off'}")
+        for n in v["nodes"]:
+            if n["state"] in ("review", "failed", "blocked"):
+                print(f"  {n['state']}: {n['id']} {n['title'][:70]}" + (f"  @{n['agent']}" if n.get("agent") else ""))
+    tot = {}
+    for a in ags:
+        for k, v in (a.get("usage") or {}).items():
+            if isinstance(v, (int, float)):
+                tot[k] = tot.get(k, 0) + v
+    budget = int(p.get("token_budget") or 0)
+    print(f"Tokens: {fmt_usage(tot)}" + (f" · ${tot['cost_usd']:.2f}" if tot.get("cost_usd") else "")
+          + (f" · budget {budget:,}" if budget else ""))
+
+
+# --------------------------------------------------------------- artifacts
+# An artifact is a folder of files the lead hands to agents as reference: a design board with its
+# notes, a prototype page, a document. A Claude artifact is saved to disk by the lead first (its
+# Artifact tool reads it into a folder), then added here. The project keeps one copy; agents get
+# the path, the text found in it, and a rendered picture of the page when a browser is installed.
+
+ART_SKIP = {".git", "node_modules", "__pycache__", ".next", "dist"}
+ART_MAX_FILES, ART_MAX_BYTES, ART_DIGEST = 600, 80 * 1024 * 1024, 14000
+NOTE_KEYS = re.compile(r"note|text|title|label|comment|descr|caption|heading|content|body|name|copy|annotation", re.I)
+
+
+def artifacts_dir():
+    return PROJECTS / PROJECT / "artifacts"
+
+
+def all_artifacts():
+    d = artifacts_dir()
+    out = [read_json(x / "artifact.json") for x in sorted(d.iterdir())] if d.is_dir() else []
+    return [a for a in out if a]
+
+
+def load_artifact(aid):
+    a = read_json(artifacts_dir() / aid / "artifact.json") if NAME_RE.match(aid or "") else None
+    if not a:
+        die(f"no artifact {aid!r} in project {PROJECT} (see: team artifact list)")
+    return a
+
+
+def html_text(html):
+    """(title, visible text, JSON blocks) of an HTML page, without running it."""
+    from html.parser import HTMLParser
+
+    class P(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.out, self.skip, self.title, self.in_title, self.json, self.in_json = [], 0, "", False, [], False
+
+        def handle_starttag(self, tag, attrs):
+            at = dict(attrs)
+            if tag == "script" and "json" in (at.get("type") or ""):
+                self.in_json = True
+                self.json.append("")
+            if tag in ("script", "style", "noscript", "template"):
+                self.skip += 1
+            elif tag == "title":
+                self.in_title = True
+            elif tag == "img" and at.get("alt"):
+                self.out.append(f"[image: {at['alt']}]")
+            elif tag in ("p", "div", "section", "article", "li", "tr", "br", "h1", "h2", "h3", "h4", "h5", "h6", "header", "footer"):
+                self.out.append("\n" + ("#" * int(tag[1]) + " " if tag[0] == "h" and tag[1:].isdigit() else ""))
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style", "noscript", "template"):
+                self.skip = max(0, self.skip - 1)
+                self.in_json = False
+            elif tag == "title":
+                self.in_title = False
+
+        def handle_data(self, data):
+            if self.in_json:
+                self.json[-1] += data
+            elif self.in_title:
+                self.title += data
+            elif not self.skip and data.strip():
+                self.out.append(data.strip() + " ")
+    p = P()
+    try:
+        p.feed(html)
+    except Exception:
+        pass
+    text = re.sub(r"[ \t]+\n", "\n", re.sub(r"\n{3,}", "\n\n", "".join(p.out))).strip()
+    return p.title.strip(), text, p.json
+
+
+def json_notes(obj, out, depth=0):
+    """The words people wrote in a data file: titles, notes, labels, comments, in the order found."""
+    if depth > 12 or len(out) > 400:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str):
+                s = v.strip()
+                if NOTE_KEYS.search(str(k)) and 1 < len(s) < 4000 and not s.startswith(("data:", "http", "#", "{")):
+                    out.append(f"{k}: {s}")
+            else:
+                json_notes(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            json_notes(v, out, depth + 1)
+
+
+def artifact_digest(files_dir, entry):
+    """What is written in an artifact, as plain text an agent can read before it opens the files."""
+    parts, title = [], ""
+    names = sorted(p for p in files_dir.rglob("*") if p.is_file())
+    names.sort(key=lambda p: (p.name != entry, p.suffix.lower() not in (".html", ".htm", ".md"), str(p)))
+    for f in names:
+        ext, rel = f.suffix.lower(), f.relative_to(files_dir).as_posix()
+        if ext not in (".html", ".htm", ".md", ".txt", ".json") or f.stat().st_size > 4 * 1024 * 1024:
+            continue
+        raw = read_text(f)
+        body = ""
+        if ext in (".html", ".htm"):
+            t, body, blocks = html_text(raw)
+            title = title or t
+            notes = []
+            for b in blocks:
+                try:
+                    json_notes(json.loads(b), notes)
+                except (json.JSONDecodeError, RecursionError):
+                    pass
+            body = (body + ("\n\nFrom the page's data:\n" + "\n".join(notes) if notes else "")).strip()
+            if len(body) < 160:
+                body += "\n(Most of this page is drawn by its script: read the source, and look at the picture.)"
+        elif ext == ".json":
+            notes = []
+            try:
+                json_notes(json.loads(raw), notes)
+            except (json.JSONDecodeError, RecursionError):
+                pass
+            body = "\n".join(notes)
+        else:
+            body = raw.strip()
+        if body.strip():
+            parts.append(f"--- {rel}\n{body.strip()}")
+        if sum(len(x) for x in parts) > ART_DIGEST:
+            break
+    text = "\n\n".join(parts)
+    if len(text) > ART_DIGEST:
+        text = text[:ART_DIGEST] + "\n… (cut here; the files have the rest)"
+    return title, text
+
+
+def find_browser():
+    """A Chromium-based browser that can draw a page to a picture without a window, or None."""
+    exe = os.environ.get("TEAM_BROWSER")
+    if exe:
+        return exe if Path(exe).is_file() else shutil.which(exe)
+    for name in ("chrome", "google-chrome", "chromium", "chromium-browser", "msedge", "microsoft-edge"):
+        if shutil.which(name):
+            return shutil.which(name)
+    roots = [os.environ.get(k) for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+    places = [Path(r) / sub for r in roots if r for sub in (r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe")]
+    places += [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+               Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+               Path("/Applications/Chromium.app/Contents/MacOS/Chromium")]
+    return next((str(p) for p in places if p.is_file()), None)
+
+
+def render_page(html, png, width=1440, height=2200):
+    """Draw an HTML file to a PNG with a headless browser. Best effort: False if it cannot."""
+    exe = None if os.environ.get("TEAM_NO_RENDER") else find_browser()
+    if not exe:
+        return False
+    import tempfile
+    prof = tempfile.mkdtemp(prefix="team-render-")
+    try:
+        subprocess.run([exe, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                        "--no-default-browser-check", "--disable-extensions", f"--user-data-dir={prof}",
+                        f"--window-size={width},{height}", "--virtual-time-budget=5000",
+                        f"--screenshot={png}", html.resolve().as_uri()],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=60, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        shutil.rmtree(prof, ignore_errors=True)
+    try:
+        return png.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def artifact_add(src, name=None, title=None, note=None):
+    """Copy a file or a folder into the project's artifacts and describe it. Returns its record."""
+    if re.match(r"^https?://", str(src)):
+        die("an artifact is added from files on disk. For a Claude artifact, read it with your Artifact tool "
+            "first (it saves the page and its files into a folder), then pass that folder: team artifact add FOLDER")
+    src = Path(src).resolve()
+    if not src.exists():
+        die(f"no such file or folder: {src}")
+    aid = re.sub(r"[^a-z0-9]+", "-", (name or (src.stem if src.is_file() else src.name)).lower()).strip("-")[:31] or "artifact"
+    if not NAME_RE.match(aid):
+        die(f"artifact names are lowercase letters, digits and dashes, not {name!r}")
+    dest = artifacts_dir() / aid
+    old = read_json(dest / "artifact.json") or {}
+    files = dest / "files"
+    shutil.rmtree(files, ignore_errors=True)
+    files.mkdir(parents=True, exist_ok=True)
+    count = size = 0
+    if src.is_file():
+        shutil.copy2(src, files / src.name)
+        count, size = 1, src.stat().st_size
+    else:
+        for root, dirs, names in os.walk(src):
+            dirs[:] = [d for d in dirs if d not in ART_SKIP]
+            for n in names:
+                p = Path(root) / n
+                try:
+                    s = p.stat().st_size
+                except OSError:
+                    continue
+                if count >= ART_MAX_FILES or size + s > ART_MAX_BYTES:
+                    die(f"{src} is too big for an artifact (more than {ART_MAX_FILES} files or {ART_MAX_BYTES >> 20} MB): pass the folder that holds just the design")
+                out = files / p.relative_to(src)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, out)
+                count, size = count + 1, size + s
+    listed = sorted(p.relative_to(files).as_posix() for p in files.rglob("*") if p.is_file())
+    if not listed:
+        die(f"{src} holds no files")
+    pages = [f for f in listed if f.lower().endswith((".html", ".htm"))]
+    entry = next((f for f in pages if f.lower() in ("index.html", "index.htm")), None) or (pages[0] if pages else listed[0])
+    found_title, text = artifact_digest(files, Path(entry).name)
+    preview = dest / "preview.png"
+    preview.unlink(missing_ok=True)
+    drawn = bool(pages) and render_page(files / entry, preview)
+    art = dict(id=aid, title=title or found_title or aid.replace("-", " ").capitalize(), note=note or old.get("note") or "",
+               source=str(src), added=time.time(), version=int(old.get("version") or 0) + 1, by=actor(),
+               path=str(files), entry=entry, files=listed[:200], count=count, bytes=size, text=text,
+               preview=str(preview) if drawn else "",
+               images=[str(files / f) for f in listed if f.lower().endswith(IMAGE_EXT)][:6])
+    atomic_write(dest / "artifact.json", json.dumps(art, indent=2))
+    return art
+
+
+def gather_artifacts(specs):
+    """--artifact values as artifact ids: a known id stays, a path is added to the project first."""
+    out = []
+    for s in specs or []:
+        s = str(s)
+        if NAME_RE.match(s) and (artifacts_dir() / s / "artifact.json").exists():
+            out.append(s)
+        else:
+            out.append(artifact_add(s)["id"])
+    return list(dict.fromkeys(out))
+
+
+def artifact_block(art, backend="codex"):
+    """What an agent is told about an artifact handed over with a message."""
+    files = art.get("files") or []
+    more = f", and {art['count'] - 12} more" if art.get("count", 0) > 12 else ""
+    lines = [f"### Artifact: {art.get('title') or art['id']} (`{art['id']}`)", "",
+             f"Folder: {art['path']}",
+             f"Open first: {art.get('entry')}",
+             "Files: " + ", ".join(files[:12]) + more]
+    if art.get("preview"):
+        lines.append("Picture of the page as a browser draws it (the top 2200 pixels at 1440 wide): " + art["preview"]
+                     + (" (attached)" if backend == "codex" else " (open it with your file-reading tool)"))
+    if art.get("note"):
+        lines += ["", "Note from the lead: " + art["note"]]
+    lines += ["", "This folder is reference material and is shared with the team: read it, do not change it. "
+              "Copy what you need (markup, styles, images, exact text and colours) into your working directory."]
+    if art.get("text"):
+        lines += ["", "What is written in it:", "", art["text"]]
+    return "\n".join(lines)
+
+
+def cmd_artifact(args):
+    act, names = args.action, list(args.names or [])
+    if act == "add":
+        if not names:
+            die("usage: team artifact add FILE_OR_FOLDER [--name ID] [--title T] [--note TEXT]")
+        a = artifact_add(names[0], name=args.name, title=args.title, note=args.note)
+        print(f"artifact {a['id']} (version {a['version']}): {a['title']}\n  {a['count']} file(s), opens with {a['entry']}\n  folder: {a['path']}")
+        print("  picture: " + (a["preview"] or "not drawn (no Chrome, Chromium or Edge found; set TEAM_BROWSER)"))
+        print(f"Hand it to an agent with: team send NAME --artifact {a['id']} \"what to build from it\"")
+        return
+    if act == "list":
+        arts = all_artifacts()
+        if args.json:
+            print(json.dumps([{k: v for k, v in a.items() if k != "text"} for a in arts], indent=2))
+        elif not arts:
+            print("no artifacts yet (team artifact add FILE_OR_FOLDER)")
+        for a in arts if not args.json else []:
+            print(f"{a['id']:<28} {a['count']:>4} file(s)  v{a['version']}  {a['title'][:60]}")
+        return
+    if act == "show":
+        a = load_artifact(names[0] if names else "")
+        print(json.dumps(a, indent=2) if args.json else artifact_block(a, "claude"))
+        return
+    if act == "rm":
+        a = load_artifact(names[0] if names else "")
+        shutil.rmtree(artifacts_dir() / a["id"], ignore_errors=True)
+        print(f"removed artifact {a['id']}")
+        return
+    die(f"unknown: team artifact {act} (add, list, show, rm)")
+
+
+# ------------------------------------------------------------ the owner acts
+# The dashboard's controls. Whatever the owner does there goes to the lead's inbox, so `team wait`
+# wakes the lead, and it wakes the agent it concerns: an answer or a message resumes that agent,
+# giving a change to an agent briefs it, sending a task back briefs its agent again.
+
+def emit_owner(kind, **data):
+    """An event from the owner (the dashboard) for the lead."""
+    d = PROJECTS / PROJECT / "owner" / "out"
+    d.mkdir(parents=True, exist_ok=True)
+    ev = dict(kind=kind, agent="owner", project=PROJECT, ts=time.time(), **data)
+    atomic_write(d / f"{time.time_ns()}-{kind}.json", json.dumps(ev, indent=2))
+    return ev
+
+
+def wake_agent(name, text):
+    """A message from the owner for one agent; it is resumed if idle. False if there is no such agent."""
+    if not name or not (agent_dir(name) / "agent.json").exists():
+        return False
+    enqueue(name, text, sender="owner")
+    start_runner(name)
+    return True
+
+
+def owner_act(action, a):
+    """Carry out one thing the owner did on the dashboard. Returns (what happened, failed)."""
+    s = lambda k: str(a.get(k) or "").strip()
+    woke = []
+
+    def agent(k="agent"):
+        name = s(k)
+        if not NAME_RE.match(name) or not (agent_dir(name) / "agent.json").exists():
+            die(f"no agent named {name!r}")
+        return name
+
+    def need(*keys):
+        missing = [k for k in keys if not s(k)]
+        if missing:
+            die("missing: " + ", ".join(missing))
+
+    def run(fn, **kw):
+        text, bad = mcp_run(fn, _ns(**kw))
+        if bad:
+            raise Fail(text)
+        return text
+
+    def done(text):
+        return text + (f"\nWoke: {', '.join(dict.fromkeys(woke))}" if woke else ""), False
+
+    def briefed(ids):
+        """The agents behind the tasks that were just briefed."""
+        nodes = (read_json(graph_path(g)) or {}).get("nodes") or {}
+        return [(nodes.get(i) or {}).get("agent") or i for i in ids]
+
+    g = s("graph") or "main"
+    if action == "answer":
+        need("qid", "text")
+        name = agent()
+        text = run(cmd_answer, name=name, qid=s("qid"), raw=s("text"))
+        woke.append(name)
+        emit_owner("owner_did", text=f"The owner answered {name}'s {s('qid').upper()}: {s('text')[:600]}")
+        return done(text)
+    if action == "send":
+        need("text")
+        name = agent()
+        wake_agent(name, s("text"))
+        woke.append(name)
+        emit_owner("owner_did", text=f"The owner wrote to {name}: {s('text')[:600]}")
+        return done(f"sent to {name}")
+    if action == "stop":
+        name = agent()
+        text = run(cmd_stop, name=name)
+        emit_owner("owner_did", text=f"The owner stopped {name}'s turn")
+        return done(text)
+    if action == "note":
+        need("text")
+        emit_owner("owner_note", text=s("text"))
+        return done("The lead has it: it is in its inbox, and `team wait` hands it over.")
+    if action == "spawn":
+        need("name", "brief")
+        if (s("sandbox") or "workspace-write") not in ("read-only", "workspace-write"):
+            die("the dashboard starts read-only and workspace-write agents; wider permissions are the lead's to give")
+        text = run(cmd_spawn, name=s("name"), raw=s("brief"), backend=s("backend") or "codex", role=s("role") or None,
+                   model=s("model") or None, effort=s("effort") or None, sandbox=s("sandbox") or "workspace-write",
+                   group=s("group") or None, worktree="" if a.get("worktree") else None)
+        woke.append(s("name"))
+        emit_owner("owner_did", text=f"The owner started the agent {s('name')} ({s('backend') or 'codex'}): {s('brief')[:400]}")
+        return done(text)
+    if action == "spec_stage":
+        need("change", "stage")
+        cid, stage, note = s("change"), s("stage"), s("note")
+        owner = read_change(open_change(cid))["assignee"]
+        text = run(cmd_spec, action="stage", names=[cid, stage], note=note or None)       # tells the lead
+        if stage == "in_progress" and wake_agent(owner, (
+                f"The owner moved the OpenSpec change `{cid}` to In progress" + (f", with this note: {note}" if note else "")
+                + f". Read it (`team spec show {cid}`) and work on its open tasks; tick each one as you finish it.")):
+            woke.append(owner)
+        return done(text)
+    if action == "spec_assign":
+        need("change")
+        cid, who = s("change"), s("agent") or "-"
+        text = run(cmd_spec, action="assign", names=[cid, who], note=s("note") or None)
+        emit_owner("spec", change=cid, stage=read_change(open_change(cid))["stage"],
+                   text=f"The owner gave {cid} to {who}" if who != "-" else f"The owner took {cid} off its agent")
+        if wake_agent(who if who != "-" else "", (
+                f"The owner gave you the OpenSpec change `{cid}`" + (f", with this note: {s('note')}" if s("note") else "")
+                + f". Read it first (`team spec show {cid}`), then work through its tasks and tick each one as you "
+                f"finish it (`team spec task {cid} TASK_ID`). End your turn with your report.")):
+            woke.append(who)
+        return done(text)
+    if action == "spec_task":
+        need("change", "task")
+        return done(run(cmd_spec, action="task", names=[s("change"), s("task")], undo=a.get("done") is False))
+    if action in ("dag_done", "dag_skip", "dag_retry"):
+        need("node")
+        nid, note = s("node"), s("note")
+        text = run(cmd_dag, action=action[4:], graph=g, names=[nid], note=note or None)   # tells the lead; autopilot goes on
+        if action == "dag_retry":           # sent back: its agent is briefed again now, autopilot or not
+            woke.extend(briefed(dag_advance(g, only=nid)))
+        woke.extend(briefed(x for x in re.findall(r"autopilot briefed: (.*)", text) for x in x.split(", ")))
+        return done(re.sub(r"\nautopilot briefed: .*", "", text))
+    if action == "dag_brief":
+        need("node")
+        started = dag_advance(g, only=s("node"))
+        if not started:
+            die(f"{s('node')} cannot start: it needs to be ready (what it waits for is done) and to name an agent")
+        woke.extend(briefed(started))
+        emit_owner("dag", graph=g, node=s("node"), status="running", text=f"The owner started the task {s('node')}")
+        return done(f"{s('node')} is briefed")
+    if action == "dag_agent":
+        need("node", "agent")
+        text = run(cmd_dag, action="set", graph=g, names=[s("node")], agent=s("agent"))
+        emit_owner("owner_did", text=f"The owner gave the task {s('node')} of the graph {g} to {s('agent')}")
+        return done(text)
+    if action == "dag_autopilot":
+        text = run(cmd_dag, action="start" if a.get("on") else "pause", graph=g)
+        emit_owner("owner_did", text=f"The owner turned the autopilot of {g} {'on' if a.get('on') else 'off'}")
+        woke.extend(briefed(x for x in re.findall(r"autopilot briefed: (.*)", text) for x in x.split(", ")))
+        return done(re.sub(r"\nautopilot briefed: .*", "", text))
+    die(f"unknown action {action!r}")
+
+
+# --------------------------------------------------------------------- mcp
+# The same commands as tools, over the Model Context Protocol (stdio, one JSON-RPC message per
+# line). Every agent's CLI is handed this server for its turns; a lead adds it to its own CLI
+# (`team mcp config` prints how). With TEAM_AGENT set it serves that agent, otherwise the lead.
+
+def _ns(**kw):
+    """The arguments a command reads, as the command line would give them, with tool values on top."""
+    base = dict(file=None, text=None, raw=None, as_agent=None, json=False, note=None, names=[], graph=None,
+                title=None, desc=None, dep=None, agent=None, spec=None, retries=None, status=None, result=None,
+                auto_accept=False, from_spec=None, type=None, why=None, what=None, capability=None, task=None,
+                assign=None, undo=False, requirements=None, peek=False, add_dir=None, mcp=None, context=None,
+                context_from=None, image=None, wait=0, turn=None, all=False, verbose=False)
+    base.update({k: None for k in SPAWN_KEYS})
+    base.update(artifact=None, name=None, force=False)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def mcp_tools():
+    S = lambda d, **x: dict({"type": "string", "description": d}, **x)
+    A = lambda d, items=None: {"type": "array", "description": d, "items": items or {"type": "string"}}
+    B = lambda d: {"type": "boolean", "description": d}
+    I = lambda d: {"type": "integer", "description": d}
+    G = S('Work graph id. Leave out for the default graph, "main".')
+    run_as = dict(backend=S("Which CLI runs it.", enum=list(BACKENDS)), model=S("Model id for that CLI."),
+                  effort=S("Thinking level.", enum=list(EFFORTS)), sandbox=S("Permissions.", enum=list(SANDBOXES)),
+                  role=S("The agent's role, one line."), cwd=S("Working folder (default: the project root)."),
+                  group=S("A label to group agents by, such as a squad or a feature."))
+    req_item = {"type": "object", "properties": dict(
+        capability=S("Capability the requirement belongs to, such as user-auth."),
+        name=S("Requirement name."), text=S("The requirement, with SHALL or MUST."),
+        op=S("ADDED (default), MODIFIED or REMOVED.", enum=["ADDED", "MODIFIED", "REMOVED"]),
+        scenarios=A("Scenarios that prove it.", {"type": "object", "properties": dict(
+            name=S("Scenario name."), steps=A('Steps, such as "WHEN the form is sent" and "THEN a session starts".'))}))}
+    node_item = {"type": "object", "properties": dict(
+        id=S("Task id: lowercase letters, digits, dashes."), title=S("What the task is, one line."),
+        description=S("The brief its agent gets."), deps=A("Ids of the tasks that must be done first."),
+        agent=S("Agent that does it; created from the run options if it does not exist yet."),
+        spec=S("OpenSpec change it implements."), retries=I("Times to retry a failed turn."),
+        artifacts=A("Artifacts its agent gets with the brief: ids, or paths."), **run_as), "required": ["id", "title"]}
+    g = lambda a: a.get("graph") or "main"
+    spawn_of = lambda a: {k: a.get(k) for k in SPAWN_KEYS}
+
+    def T(name, who, desc, props, required, call):
+        return dict(name=name, who=who, description=desc, properties=props, required=required, call=call)
+
+    return [
+        # ---- an agent talking to the lead and to teammates
+        T("team_ask", "agent", "Ask the lead a question you cannot settle from the files. Returns the question id; the answer "
+          "arrives as a later message in your thread. Carry on with what does not depend on it.",
+          dict(text=S("The question."), wait_seconds=I("Wait up to this long (max 120) for the answer before returning.")), ["text"],
+          lambda a: (cmd_ask, _ns(raw=a["text"], wait=max(0, min(int(a.get("wait_seconds") or 0), 120))))),
+        T("team_note", "agent", "Send the lead a short progress note, a blocker, or a problem found in somebody else's work.",
+          dict(text=S("The note.")), ["text"], lambda a: (cmd_note, _ns(raw=a["text"]))),
+        T("team_remember", "agent", "Save a durable fact to your memory file, which survives a fresh thread.",
+          dict(text=S("The fact.")), ["text"], lambda a: (cmd_remember, _ns(raw=a["text"]))),
+        T("team_tell", "agent", "Message a teammate directly; it is woken if idle. The lead can read it.",
+          dict(to=S("Teammate's name."), text=S("The message.")), ["to", "text"],
+          lambda a: (cmd_tell, _ns(to=a["to"], raw=a["text"]))),
+        T("team_whoami", "agent", "Your name, role, folder and permissions on this team.", {}, [], lambda a: (cmd_whoami, _ns())),
+        T("team_agents", "both", "Who is on the team: name, state and role.", {}, [], lambda a: (cmd_agents, _ns())),
+        # ---- specs
+        T("spec_list", "both", "The OpenSpec board: every change by stage (backlog, in progress, in review, in QA, done) "
+          "with its task count and owner, and every spec.", {}, [], lambda a: (cmd_spec, _ns(action="list"))),
+        T("spec_show", "both", "One change in full (proposal, tasks with their ids, design, requirement deltas) or one spec.",
+          dict(id=S("Change id or spec id."), type=S("Only if a change and a spec share the id.", enum=["change", "spec"])), ["id"],
+          lambda a: (cmd_spec, _ns(action="show", names=[a["id"]], type=a.get("type")))),
+        T("spec_create", "both", "Propose a change: creates openspec/changes/<id>/ with proposal.md, and tasks.md and "
+          "requirement deltas when given. Returns what is still to write.",
+          dict(id=S("Kebab-case change id, such as add-login."), title=S("Title."), why=S("Why it is needed."),
+               what_changes=A("What will change, one item each."), capabilities=A("Capabilities it adds or changes."),
+               tasks=A("Implementation tasks, in order."), requirements=A("Requirements with scenarios.", req_item)), ["id"],
+          lambda a: (cmd_spec, _ns(action="new", names=[a["id"]], title=a.get("title"), why=a.get("why"),
+                                   what=a.get("what_changes"), capability=a.get("capabilities"), task=a.get("tasks"),
+                                   requirements=a.get("requirements")))),
+        T("spec_task", "both", "Tick (or untick) tasks of a change in its tasks.md. The board follows: the first tick moves "
+          "the change to in progress, the last one to in review.",
+          dict(change=S("Change id."), tasks=A('Task ids as shown by spec_show, such as "1.2".'), done=B("false to untick.")),
+          ["change", "tasks"],
+          lambda a: (cmd_spec, _ns(action="task", names=[a["change"]] + [str(t) for t in a["tasks"]], undo=a.get("done") is False))),
+        T("spec_stage", "both", "Move a change on the board. `auto` lets it follow its tasks again.",
+          dict(change=S("Change id."), stage=S("Where it is now.", enum=list(STAGE_IDS) + ["auto"]),
+               note=S("Why, or what to look at.")), ["change", "stage"],
+          lambda a: (cmd_spec, _ns(action="stage", names=[a["change"], a["stage"]], note=a.get("note")))),
+        T("spec_claim", "agent", "Take a change: you become its owner, and it moves from backlog to in progress.",
+          dict(change=S("Change id.")), ["change"], lambda a: (cmd_spec, _ns(action="claim", names=[a["change"]]))),
+        T("spec_assign", "lead", "Say which agent owns a change.",
+          dict(change=S("Change id."), agent=S('Agent name, or "-" for nobody.')), ["change", "agent"],
+          lambda a: (cmd_spec, _ns(action="assign", names=[a["change"], a["agent"]]))),
+        T("spec_validate", "both", "Check one change, or every open change, against the OpenSpec format.",
+          dict(change=S("Change id; leave out for all.")), [],
+          lambda a: (cmd_spec, _ns(action="validate", names=[a["change"]] if a.get("change") else []))),
+        T("spec_archive", "lead", "Close a finished change: merge its requirement deltas into the specs and move it to the archive.",
+          dict(change=S("Change id."), force=B("Archive it even with unticked tasks or missing requirements.")), ["change"],
+          lambda a: (cmd_spec, _ns(action="archive", names=[a["change"]], force=bool(a.get("force"))))),
+        T("spec_init", "lead", "Create the project's openspec/ folder.", {}, [], lambda a: (cmd_spec, _ns(action="init"))),
+        T("artifact_list", "both", "The project's artifacts: designs, prototypes and documents handed to agents.", {}, [],
+          lambda a: (cmd_artifact, _ns(action="list"))),
+        T("artifact_show", "both", "One artifact: its folder, its files and the text written in it.",
+          dict(id=S("Artifact id.")), ["id"], lambda a: (cmd_artifact, _ns(action="show", names=[a["id"]]))),
+        # ---- work graphs
+        T("dag_list", "both", "The project's work graphs with their progress.", {}, [], lambda a: (cmd_dag, _ns(action="list"))),
+        T("dag_show", "both", "A work graph: every task with its state, dependencies and agent. With `node`, one task in full "
+          "(brief, result, history).", dict(graph=G, node=S("Task id.")), [],
+          lambda a: (cmd_dag, _ns(action="show", graph=g(a), names=[a["node"]] if a.get("node") else []))),
+        T("dag_next", "both", "Tasks that can be started now (for an agent: its own and unassigned ones).", dict(graph=G), [],
+          lambda a: (cmd_dag, _ns(action="next", graph=a.get("graph")))),
+        T("dag_add_node", "both", "Add a task to a work graph. It starts when the tasks it depends on are done.",
+          dict(node_item["properties"], graph=G), ["id", "title"],
+          lambda a: (cmd_dag, _ns(action="add", graph=g(a), names=[a["id"]], title=a["title"], desc=a.get("description"),
+                                  dep=a.get("deps"), agent=a.get("agent"), spec=a.get("spec"), retries=a.get("retries"),
+                                  artifact=a.get("artifacts"), **spawn_of(a)))),
+        T("dag_update_node", "both", "Say where a task stands, or change it. An agent uses blocked or failed with a note; "
+          "the lead uses done (accept), pending (retry) or skipped.",
+          dict(node=S("Task id."), status=S("New status.", enum=list(NODE_STATUS)), note=S("A line for the task's history."),
+               result=S("What came out of it."), agent=S("Agent that does it."), title=S("New title."),
+               description=S("New brief."), graph=G), ["node"],
+          lambda a: (cmd_dag, _ns(action="set", graph=g(a), names=[a["node"]], status=a.get("status"), note=a.get("note"),
+                                  result=a.get("result"), agent=a.get("agent"), title=a.get("title"), desc=a.get("description")))),
+        T("dag_link", "both", "Make task `to` depend on task `from` (or remove that dependency).",
+          {"from": S("Task that must be done first."), "to": S("Task that waits for it."), "remove": B("true to remove it."), "graph": G},
+          ["from", "to"],
+          lambda a: (cmd_dag, _ns(action="unlink" if a.get("remove") else "link", graph=g(a), names=[a["from"], a["to"]]))),
+        T("dag_claim", "agent", "Take a ready task of a work graph: it becomes yours and running.",
+          dict(node=S("Task id."), graph=G), ["node"], lambda a: (cmd_dag, _ns(action="claim", graph=g(a), names=[a["node"]]))),
+        T("dag_create", "lead", "Create a work graph in one call, with its tasks and their dependencies. With `start`, "
+          "autopilot briefs each task's agent as soon as its dependencies are done.",
+          dict(graph=G, title=S("What the graph delivers."), nodes=A("The tasks.", node_item),
+               auto_accept=B("true: a finished turn makes its task done. false (default): it waits for your check."),
+               from_spec=S("Make one task per task group of this OpenSpec change."), start=B("Turn autopilot on at once.")), [],
+          lambda a: (_dag_create_tool, _ns(graph=g(a), title=a.get("title"), nodes=a.get("nodes") or [],
+                                           auto_accept=bool(a.get("auto_accept")), from_spec=a.get("from_spec"),
+                                           start=bool(a.get("start"))))),
+        T("dag_start", "lead", "Turn a graph's autopilot on: ready tasks are briefed to their agents, and each finished turn "
+          "starts what it unblocks.", dict(graph=G), [], lambda a: (cmd_dag, _ns(action="start", graph=g(a)))),
+        T("dag_pause", "lead", "Turn autopilot off: running tasks finish, nothing new starts.", dict(graph=G), [],
+          lambda a: (cmd_dag, _ns(action="pause", graph=g(a)))),
+        T("dag_remove_node", "lead", "Remove a task from a graph.", dict(node=S("Task id."), graph=G), ["node"],
+          lambda a: (cmd_dag, _ns(action="rm", graph=g(a), names=[a["node"]]))),
+        # ---- the lead running the team
+        T("team_guide", "lead", "How to lead a team with these tools: the loop, briefs, specs, work graphs, artifacts, the "
+          "owner's dashboard, what to do when something goes wrong. Read it once before you orchestrate.", {}, [],
+          lambda a: (lambda ns: print(skill_text()), _ns())),
+        T("team_status", "lead", "One screen: agents by state, open questions, the spec board, work graphs, tokens.", {}, [],
+          lambda a: (cmd_status, _ns())),
+        T("team_list", "lead", "Every agent with its state, model, permissions and tokens.", dict(group=S("Only this group.")), [],
+          lambda a: (cmd_list, _ns(group=a.get("group")))),
+        T("team_spawn", "lead", "Create an agent and give it its first brief.",
+          dict(name=S("Agent name: lowercase letters, digits, dashes."), brief=S("The brief: goal, files to start from, "
+               "what is out of scope, what done looks like, when to ask."), network=B("Allow network."),
+               worktree=B("Give it its own git worktree of the project."),
+               artifacts=A("Artifacts to hand over with the brief: ids, or paths of files or folders."), **run_as), ["name", "brief"],
+          lambda a: (cmd_spawn, _ns(name=a["name"], raw=a["brief"], artifact=a.get("artifacts"), **dict(
+              spawn_of(a), backend=a.get("backend") or "codex", sandbox=a.get("sandbox") or "workspace-write",
+              worktree="" if a.get("worktree") else None)))),
+        T("team_send", "lead", "Send an agent its next message (queued if a turn is running).",
+          dict(name=S("Agent name."), text=S("The message."),
+               artifacts=A("Artifacts to hand over with it: ids, or paths of files or folders.")), ["name", "text"],
+          lambda a: (cmd_send, _ns(name=a["name"], raw=a["text"], artifact=a.get("artifacts")))),
+        T("artifact_add", "lead", "Add a design, prototype or document to the project so agents can be handed it: a file or "
+          "a folder on disk. For a Claude artifact, read it with your Artifact tool first (that saves its page and files "
+          "into a folder) and pass that folder. Returns its id; a picture of the page is drawn when a browser is installed.",
+          dict(path=S("File or folder."), name=S("Id for it: lowercase letters, digits, dashes."), title=S("Title."),
+               note=S("What an agent should know about it: what to build from it, what to ignore.")), ["path"],
+          lambda a: (cmd_artifact, _ns(action="add", names=[a["path"]], name=a.get("name"), title=a.get("title"), note=a.get("note")))),
+        T("team_broadcast", "lead", "Send the same message to every agent, or to one group.",
+          dict(text=S("The message."), group=S("Only this group.")), ["text"],
+          lambda a: (cmd_broadcast, _ns(raw=a["text"], group=a.get("group")))),
+        T("team_answer", "lead", "Answer a question an agent asked.",
+          dict(name=S("Agent name."), qid=S("Question id, such as Q2."), text=S("The answer.")), ["name", "qid", "text"],
+          lambda a: (cmd_answer, _ns(name=a["name"], qid=a["qid"], raw=a["text"]))),
+        T("team_inbox", "lead", "Unread questions, notes and finished turns.", dict(peek=B("true leaves them unread.")), [],
+          lambda a: (cmd_inbox, _ns(peek=bool(a.get("peek"))))),
+        T("team_wait", "lead", "Wait until an agent asks, notes, or finishes or fails a turn, then return what arrived.",
+          dict(timeout_seconds=I("How long to wait (default 50, max 280).")), [],
+          lambda a: (cmd_wait, _ns(timeout=max(1, min(int(a.get("timeout_seconds") or 50), 280))))),
+        T("team_last", "lead", "An agent's last report.", dict(name=S("Agent name.")), ["name"],
+          lambda a: (cmd_last, _ns(name=a["name"]))),
+        T("team_log", "lead", "An agent's recent transcript: messages, commands, edits.",
+          dict(name=S("Agent name."), turn=I("Only this turn.")), ["name"],
+          lambda a: (cmd_log, _ns(name=a["name"], turn=a.get("turn")))),
+        T("team_stop", "lead", "Stop an agent's running turn.", dict(name=S("Agent name.")), ["name"],
+          lambda a: (cmd_stop, _ns(name=a["name"]))),
+    ]
+
+
+def _dag_create_tool(ns):
+    nodes = list(ns.nodes) + (nodes_from_spec(ns.from_spec) if ns.from_spec else [])
+    grp = graph_create(ns.graph, ns.title or (f"Change {ns.from_spec}" if ns.from_spec else ""), ns.auto_accept, nodes)
+    print(f"work graph {ns.graph} created with {len(grp['nodes'])} task(s)")
+    if ns.start:
+        cmd_dag(_ns(action="start", graph=ns.graph))
+
+
+def mcp_run(fn, ns):
+    """Run a command as a tool call: what it printed is the result."""
+    import contextlib
+    import io
+    out, err, bad = io.StringIO(), io.StringIO(), False
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            fn(ns)
+    except Fail:
+        bad = True
+    except SystemExit:               # `wait` and `validate` say how it went in their exit code
+        pass
+    except Exception as e:
+        bad = True
+        err.write(f"{type(e).__name__}: {e}")
+    text = "\n".join(x.strip() for x in (out.getvalue(), err.getvalue()) if x.strip())
+    return text or "ok", bad
+
+
+def cmd_mcp(args):
+    py, me_ = sys.executable, str(TOOL_DIR / "team.py")
+    if args.action == "config":
+        print("Add the `team` MCP server to the CLI that leads the team (agents get it by themselves):\n")
+        print(f'  Claude Code   claude mcp add team -- "{py}" "{me_}" mcp')
+        print(f'  Codex         codex mcp add team -- "{py}" "{me_}" mcp')
+        print(f'  Antigravity   agy mcp add team "{py}" "{me_}" mcp')
+        print("\nOr as JSON, for any MCP client (TEAM_PROJECT picks the project when you have several):\n")
+        print(json.dumps({"mcpServers": {"team": {"command": py, "args": [me_, "mcp"],
+                                                   "env": {"TEAM_PROJECT": args.project or "<project id>"}}}}, indent=2))
+        return
+    role = "agent" if os.environ.get("TEAM_AGENT") else "lead"
+    tools = {t["name"]: t for t in mcp_tools() if t["who"] in ("both", role)}
+    project_prop = {"type": "string", "description": "Project id, when you lead more than one project."}
+    wire = sys.stdout
+    try:
+        wire.reconfigure(newline="\n")
+    except Exception:
+        pass
+
+    trace = os.environ.get("TEAM_MCP_LOG")      # a file to record the conversation in, for debugging a client
+
+    def note(way, text):
+        if trace:
+            with open(trace, "a", encoding="utf-8") as f:
+                f.write(f"{stamp()} {way} {text[:4000]}\n")
+
+    def send(msg):
+        text = json.dumps(msg)
+        note("<-", text)
+        wire.write(text + "\n")
+        wire.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        note("->", line)
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            continue
+        if not isinstance(req, dict):
+            continue
+        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        if method == "initialize":
+            result = dict(protocolVersion=params.get("protocolVersion") or "2024-11-05", capabilities={"tools": {}},
+                          serverInfo=dict(name="agent-team", version="1.0"),
+                          instructions=("You are an agent on a team run by a lead. team_* tools reach the lead and "
+                                        "teammates; spec_* tools read and update the project's OpenSpec changes; dag_* "
+                                        "tools read and update its work graph." if role == "agent" else
+                                        "You lead a team of coding agents. team_* tools run the agents, spec_* tools "
+                                        "manage OpenSpec changes, dag_* tools manage work graphs with dependencies, "
+                                        "artifact_* tools hand designs and documents to agents. Call team_guide once "
+                                        "for the playbook, and team_status at the start of every session."))
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": [dict(name=t["name"], description=t["description"], inputSchema={
+                "type": "object", "required": t["required"],
+                "properties": dict(t["properties"], **({"project": project_prop} if role == "lead" else {}))})
+                for t in tools.values()]}
+        elif method == "tools/call":
+            t, a = tools.get(params.get("name")), params.get("arguments") or {}
+            if not t:
+                result = {"content": [{"type": "text", "text": f"no tool named {params.get('name')!r}"}], "isError": True}
+            else:
+                missing = [k for k in t["required"] if a.get(k) in (None, "", [])]
+                try:
+                    if missing:
+                        raise Fail("missing: " + ", ".join(missing))
+                    resolve_project(a.get("project") if role == "lead" else None)
+                    text, bad = mcp_run(*t["call"](a))
+                except Fail as e:
+                    text, bad = e.msg, True
+                except Exception as e:
+                    text, bad = f"{type(e).__name__}: {e}", True
+                result = {"content": [{"type": "text", "text": text}], "isError": bad}
+        elif method == "resources/list":
+            result = {"resources": []}
+        elif method == "resources/templates/list":
+            result = {"resourceTemplates": []}
+        elif method == "prompts/list":
+            result = {"prompts": []}
+        elif rid is None:            # a notification
+            continue
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+            continue
+        if rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+# ------------------------------------------------------------------- skill
+
+SKILL_MARK = ("<!-- agent-team:start -->", "<!-- agent-team:end -->")
+
+
+def skill_text():
+    t = read_text(TOOL_DIR / "skills" / "agent-team" / "SKILL.md")
+    shim = TOOL_DIR / ("team.cmd" if os.name == "nt" else "team")
+    return t.replace("{{TEAM_PY}}", str(TOOL_DIR / "team.py")).replace("{{TEAM}}", str(shim))
+
+
+def cmd_skill(args):
+    text = skill_text()
+    if args.action == "show":
+        print(text)
+        return
+    targets = []
+    if args.dir:                     # one project: its own skill folder and a pointer in AGENTS.md
+        root = Path(args.dir).resolve()
+        if not root.is_dir():
+            die(f"no such directory: {root}")
+        targets.append(root / ".claude" / "skills" / "agent-team" / "SKILL.md")
+        targets.append(root / ".agents" / "skills" / "agent-team" / "SKILL.md")       # Antigravity, and the shared layout
+        pointer = "\n".join([
+            SKILL_MARK[0], "# Agent team", "",
+            "This project can be worked on by a team of AI agents (Codex, Claude Code and Antigravity) run by one "
+            f"lead with the `team` CLI at `{TOOL_DIR}`.",
+            "If you are asked to delegate, orchestrate or check on agents, to plan work as specs or as a task "
+            "graph, or to hand a design to an agent, read the guide first: run "
+            f"`python \"{TOOL_DIR / 'team.py'}\" skill show` (also at `.claude/skills/agent-team/SKILL.md` "
+            "and `.agents/skills/agent-team/SKILL.md`).",
+            "If you are one of the agents, your brief already tells you how to reach the lead.",
+            SKILL_MARK[1], ""])
+        ag = root / "AGENTS.md"
+        old = read_text(ag)
+        if SKILL_MARK[0] in old and SKILL_MARK[1] in old:
+            a, b = old.index(SKILL_MARK[0]), old.index(SKILL_MARK[1]) + len(SKILL_MARK[1])
+            new = old[:a] + pointer.strip() + old[b:]
+        else:
+            new = (old.rstrip() + "\n\n" if old.strip() else "") + pointer
+        atomic_write(ag, new)
+        print(f"wrote the agent-team section in {ag}")
+    else:                            # this user: every Claude Code and Codex session on the machine
+        targets.append(Path.home() / ".claude" / "skills" / "agent-team" / "SKILL.md")
+        targets.append(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "skills" / "agent-team" / "SKILL.md")
+        if (Path.home() / ".gemini").is_dir():       # Antigravity (app, IDE and CLI) reads this one
+            targets.append(Path.home() / ".gemini" / "config" / "skills" / "agent-team" / "SKILL.md")
+    for t in targets:
+        atomic_write(t, text)
+        print(f"wrote {t}")
+    print("New agent sessions will list the agent-team skill; running ones need a restart.")
+
+
+# --------------------------------------------------------------- dashboard
+
+def model_label(a):
+    """The model an agent runs on, resolving the CLI's own default where the lead named none."""
+    if a.get("model"):
+        return a["model"]
+    if a.get("backend", "codex") == "codex":
+        cfg = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+        m = re.search(r'^model\s*=\s*"([^"]+)"', read_text(cfg), re.M)
+        return m.group(1) if m else "Codex default"
+    return "Antigravity default" if a.get("backend") == "antigravity" else "Claude Code default"
+
+
+def effort_label(a):
+    """The thinking level, where the lead sets it apart from the model."""
+    b = a.get("backend", "codex")
+    if b == "codex" or (b == "antigravity" and a.get("model") and not AGY_EFFORT_RE.search(a["model"])):
+        return a.get("effort") or ""
+    return ""
+
+
+def api_agent_summary(a):
+    name = a["name"]
+    code, label = state_of(a)
+    t = active_turn(name)
+    tdir = agent_dir(name) / "turns"
+    metas = sorted(tdir.glob("*.meta.json"))
+    task, now, quiet, node = "", "", None, None
+    # When it last got a message or finished a turn. Commands running inside a
+    # turn do not count, so a list sorted by this does not jump about.
+    activity = a.get("created") or 0
+    if metas:
+        m = read_json(metas[-1]) or {}
+        activity = max(activity, m.get("started") or 0, m.get("ended") or 0)
+        msgs = m.get("messages") or []
+        task = msgs[-1]["text"] if msgs else ""
+        if code == "running":
+            stem = metas[-1].name[:-len(".meta.json")]
+            node = next((x.get("node") for x in msgs if x.get("node")), None)    # the graph task it works on
+            try:                     # seconds since the CLI last said anything: a hung turn shows here
+                quiet = max(0, int(time.time() - (tdir / f"{stem}.events.jsonl").stat().st_mtime))
+            except OSError:
+                quiet = int(time.time() - (m.get("started") or time.time()))
+            ents = turn_entries(tdir / f"{stem}.events.jsonl", a.get("backend", "codex"))
+            if ents:
+                e = ents[-1]         # what it is doing this second, and since when (for a live timer)
+                text = e.get("command") if e["kind"] == "command" else entry_text(e)
+                now = dict(kind=e["kind"], text=(text or "")[:300], since=e.get("ts"),
+                           running=e.get("state") == "running" or bool(e.get("streaming")))
+    return dict(name=name, role=a.get("role"), backend=a.get("backend", "codex"),
+                model=model_label(a), effort=effort_label(a), group=a.get("group") or "",
+                worktree=a.get("worktree"), turn_timeout=a.get("turn_timeout"), quiet=quiet, node=node,
+                sandbox=a["sandbox"],
+                network=a.get("network"), cwd=a["cwd"], turns=a.get("turns", 0), state=code,
+                state_label=label, turn_started=t["started"] if t else None, usage=a.get("usage") or {},
+                created=a.get("created"), last_activity=a.get("last_activity"), activity=activity,
+                task=task[:1200], now=now,
+                queued=len(pending(name)), thread_id=a.get("thread_id"), add_dirs=a.get("add_dirs") or [],
+                mcp=a.get("mcp") or [], model_changes=a.get("model_changes") or [],
+                open_questions=[dict(qid=q, text=ev["text"], ts=ev["ts"])
+                                for q, ev in sorted(open_questions(name).items())])
+
+
+def overview(hours=24):
+    """The whole project on one page: fleet, spending, the last day's turns, specs, graphs, questions."""
+    now = time.time()
+    since = now - hours * 3600
+    ags = all_agents()
+    states, backends, groups, usage, turns, asked = {}, {}, {}, {}, [], []
+    for a in ags:
+        name = a["name"]
+        code = state_of(a)[0]
+        states[code] = states.get(code, 0) + 1
+        backends[a.get("backend", "codex")] = backends.get(a.get("backend", "codex"), 0) + 1
+        if a.get("group"):
+            groups[a["group"]] = groups.get(a["group"], 0) + 1
+        for k, v in (a.get("usage") or {}).items():
+            if isinstance(v, (int, float)):
+                usage[k] = usage.get(k, 0) + v
+        for q, ev in open_questions(name).items():
+            asked.append(dict(agent=name, qid=q, text=ev["text"][:600], ts=ev["ts"]))
+        live = active_turn(name)
+        try:
+            with os.scandir(agent_dir(name) / "turns") as it:
+                recent = sorted(e.path for e in it if e.name.endswith(".meta.json") and e.stat().st_mtime >= since)
+        except OSError:
+            recent = []
+        for path in recent[-60:]:
+            m = read_json(Path(path)) or {}
+            if not m.get("started"):
+                continue
+            u = m.get("usage") or {}
+            msgs = m.get("messages") or []
+            status, ended = m.get("status") or "running", m.get("ended")
+            if not ended and not (live and live.get("turn") == m.get("turn")):
+                status, ended = "interrupted", m["started"]      # its runner is gone
+            turns.append(dict(agent=name, backend=a.get("backend", "codex"), turn=m.get("turn"), started=m["started"],
+                              ended=ended, status=status, tokens=u.get("input_tokens", 0) + u.get("output_tokens", 0),
+                              node=next((x.get("node") for x in msgs if x.get("node")), None),
+                              task=(msgs[-1].get("text") or "")[:200] if msgs else ""))
+    turns.sort(key=lambda t: t["started"])
+    o = specs_overview()
+    p = project_info()
+    return dict(now=now, hours=hours, agents=len(ags), states=states, backends=backends, groups=groups, usage=usage,
+                turns=turns[-500:], questions=sorted(asked, key=lambda q: q["ts"]),
+                specs=dict(initialized=o["initialized"], specs=len(o["specs"]),
+                           stages=[dict(id=s, label=l, count=sum(1 for c in o["changes"] if c["stage"] == s)) for s, l in STAGES]),
+                graphs=[{k: v for k, v in graph_view(g).items() if k != "nodes"} for g in all_graphs()],
+                token_budget=int(p.get("token_budget") or 0), max_running=int(p.get("max_running") or DEFAULT_MAX_RUNNING))
+
+
+def agent_sig(name):
+    """Changes whenever anything the dashboard shows about an agent changes."""
+    d = agent_dir(name)
+    parts = []
+    for sub in ("", "out", "out/read", "queue", "answers", "turns"):
+        try:
+            with os.scandir(d / sub if sub else d) as it:
+                for e in it:
+                    if e.is_file():
+                        s = e.stat()
+                        parts.append((sub, e.name, s.st_mtime_ns, s.st_size))
+        except OSError:
+            pass
+    a = read_json(d / "agent.json") or {"name": name, "sandbox": ""}
+    return hash((tuple(sorted(parts)), state_of(a)[0] if a.get("sandbox") else ""))
+
+
+def team_sig():
+    own = PROJECTS / PROJECT / "owner" / "out"
+    try:
+        said = tuple(sorted(os.listdir(own))) + tuple(sorted(os.listdir(own / "read")) if (own / "read").is_dir() else ())
+    except OSError:
+        said = ()
+    return hash((tuple((a["name"], agent_sig(a["name"])) for a in all_agents()), said))
+
+
+def api(path, q):
+    def one(k, d=""):
+        return (q.get(k) or [d])[0]
+    if path == "/api/projects":
+        out = []
+        for p in all_projects():
+            use_project(p["id"])
+            ags = all_agents()
+            out.append(dict(p, agents=len(ags),
+                            running=sum(1 for a in ags if state_of(a)[0] in ("running", "starting")),
+                            waiting=sum(len(open_questions(a["name"])) for a in ags)))
+        return out
+    pid = one("project")
+    if not NAME_RE.match(pid) or not (PROJECTS / pid / "project.json").exists():
+        return None
+    use_project(pid)
+    if path == "/api/state":
+        return dict(now=time.time(), project=dict(project_info(), rules=read_text(rules_path())), controls=CONTROLS,
+                    agents=[api_agent_summary(a) for a in all_agents()], events=recent_events())
+    if path == "/api/agent":
+        name = one("name")
+        if not NAME_RE.match(name) or not (agent_dir(name) / "agent.json").exists():
+            return None
+        a = load_agent(name)
+        ans = agent_dir(name) / "answers"
+        qs = [dict(qid=k, text=ev["text"], ts=ev["ts"], answer=(read_json(ans / f"{k}.json") or {}).get("text"))
+              for k, ev in sorted(questions(name).items(), key=lambda kv: kv[1]["ts"])]
+        n = one("turns", "8")
+        return dict(now=time.time(), agent=api_agent_summary(a),
+                    turns=transcript(name, last=None if n == "all" else int(n)),
+                    total_turns=a.get("turns", 0), memory=read_text(agent_dir(name) / "memory.md"),
+                    questions=qs)
+    if path == "/api/specs":
+        return specs_overview()
+    if path == "/api/spec":
+        return spec_detail(one("kind", "change"), one("id"))
+    if path == "/api/graphs":
+        return dict(graphs=[graph_view(g) for g in all_graphs()])
+    if path == "/api/overview":
+        return overview()
+    if path == "/api/artifacts":
+        return dict(artifacts=[{k: v for k, v in a.items() if k != "text"} for a in all_artifacts()])
+    return None
+
+
+def cmd_serve(args):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse, parse_qs, unquote
+    global CONTROLS
+    CONTROLS = not getattr(args, "read_only", False)
+    dist = TOOL_DIR / "ui" / "dist"
+    lock = threading.RLock()        # the API switches the current project per call
+
+    def locked_api(path, q):
+        with lock:
+            try:
+                return api(path, q)
+            except SystemExit:
+                return None
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def out(self, body, ctype, code=200, extra=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def stream(self, q):
+            """Server-sent events: the team's state, and one agent's thread, pushed as they change."""
+            pid = (q.get("project") or [""])[0]
+            name = (q.get("agent") or [""])[0]
+            if not NAME_RE.match(pid) or not (PROJECTS / pid / "project.json").exists():
+                return self.out(b'{"error":"not found"}', "application/json", 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            want = {w for w in (q.get("want") or [""])[0].split(",") if w in ("specs", "graphs", "overview")}
+            seen_team = seen_agent = None
+            seen, slow = {}, 0.0
+            beat = time.time()
+            while True:
+                team = agent = None
+                more = {}
+                with lock:
+                    try:
+                        use_project(pid)
+                        tsig = team_sig()
+                        if tsig != seen_team:
+                            seen_team, team = tsig, api("/api/state", {"project": [pid]})
+                        if name and NAME_RE.match(name) and (agent_dir(name) / "agent.json").exists():
+                            sig = agent_sig(name)
+                            if sig != seen_agent:
+                                seen_agent = sig
+                                agent = api("/api/agent", {"project": [pid], "name": [name], "turns": q.get("turns") or ["12"]})
+                        if want and time.time() - slow >= 1.0:      # these walk folders: once a second is live enough
+                            slow = time.time()
+                            try:
+                                ssig, gsig = specs_sig(), graphs_sig()
+                                busy = tuple(sorted(a["name"] for a in all_agents() if active_turn(a["name"])))
+                                if "specs" in want and seen.get("specs") != (ssig, gsig, busy):
+                                    more["specs"] = specs_overview()
+                                    seen["specs"] = (ssig, gsig, busy)
+                                if "graphs" in want and seen.get("graphs") != (gsig, busy):
+                                    more["graphs"] = api("/api/graphs", {"project": [pid]})
+                                    seen["graphs"] = (gsig, busy)
+                                if "overview" in want and seen.get("overview") != (tsig, ssig, gsig):
+                                    more["overview"] = overview()
+                                    seen["overview"] = (tsig, ssig, gsig)
+                            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                                pass             # a file changed while it was read: the next round has it
+                    except SystemExit:
+                        return
+                for kind, data in (("state", team), ("agent", agent)) + tuple(more.items()):
+                    if data is not None:
+                        self.wfile.write(f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode())
+                        beat = time.time()
+                if time.time() - beat > 15:
+                    self.wfile.write(b": keep-alive\n\n")
+                    beat = time.time()
+                self.wfile.flush()
+                time.sleep(0.4)
+
+        def picture(self, q):
+            """An image an agent made or was given, for the chat. Nothing else is served from disk."""
+            pid, name, path = ((q.get(k) or [""])[0] for k in ("project", "agent", "path"))
+            with lock:
+                try:
+                    if not NAME_RE.match(pid) or not NAME_RE.match(name):
+                        raise SystemExit
+                    use_project(pid)
+                    a = load_agent(name)
+                    p = image_ok(a, path)
+                    if not p:                 # or one the lead attached to a message
+                        given = {str(Path(i).resolve()) for mp in (agent_dir(name) / "turns").glob("*.meta.json")
+                                 for m in (read_json(mp) or {}).get("messages") or [] for i in m.get("images") or []}
+                        cand = Path(path).resolve()
+                        p = cand if str(cand) in given and cand.is_file() and cand.suffix.lower() in IMAGE_EXT else None
+                except (SystemExit, OSError):
+                    p = None
+            if not p:
+                return self.out(b"not found", "text/plain", 404)
+            ctype = "image/svg+xml" if p.suffix.lower() == ".svg" else (mimetypes.guess_type(p.name)[0] or "image/png")
+            self.out(p.read_bytes(), ctype, extra=(("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'"),))
+
+        def artifact(self, path):
+            """A file of an artifact, for the preview. Served as a sandboxed document: its scripts run
+            without this site's origin, so a page somebody designed cannot use the controls below."""
+            bits = [unquote(x) for x in path.split("/") if x]          # api, artifact, project, id, file...
+            f = None
+            if len(bits) >= 5 and NAME_RE.match(bits[2]) and NAME_RE.match(bits[3]):
+                base = (PROJECTS / bits[2] / "artifacts" / bits[3]).resolve()
+                cand = (base / "preview.png" if bits[4:] == ["preview.png"] else base / "files" / Path(*bits[4:])).resolve()
+                if _inside(cand, base) and cand.is_file():
+                    f = cand
+            if not f:
+                return self.out(b"not found", "text/plain", 404)
+            ctype = "image/svg+xml" if f.suffix.lower() == ".svg" else (mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+            self.out(f.read_bytes(), ctype, extra=(("Content-Security-Policy", "sandbox allow-scripts"),
+                                                   ("X-Content-Type-Options", "nosniff")))
+
+        def trusted(self):
+            """Only this dashboard's own page may act: a request from another site, or one that
+            reached this server under another name, is refused."""
+            mine = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
+            host, origin = self.headers.get("Host", ""), self.headers.get("Origin")
+            if host not in mine or not self.headers.get("Content-Type", "").startswith("application/json"):
+                return False
+            if origin is not None and origin not in {f"http://{h}" for h in mine}:
+                return False
+            return self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
+
+        def do_POST(self):
+            global ACTING
+            u = urlparse(self.path)
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if not 0 < size <= 1_000_000:
+                    self.close_connection = True
+                    return self.out(b'{"ok":false,"text":"too large"}', "application/json", 413)
+                body = self.rfile.read(size)        # read before answering, so a refusal is an answer, not a reset
+                if u.path != "/api/act":
+                    return self.out(b'{"error":"not found"}', "application/json", 404)
+                if not CONTROLS:
+                    return self.out(b'{"ok":false,"text":"This dashboard was started read-only."}', "application/json", 403)
+                if not self.trusted():
+                    return self.out(b'{"ok":false,"text":"refused"}', "application/json", 403)
+                try:
+                    req = json.loads(body.decode("utf-8"))
+                    pid, action = str(req.get("project") or ""), str(req.get("action") or "")
+                except (ValueError, AttributeError):
+                    return self.out(b'{"ok":false,"text":"not JSON"}', "application/json", 400)
+                with lock:
+                    ACTING = "owner"
+                    try:
+                        if not NAME_RE.match(pid) or not (PROJECTS / pid / "project.json").exists():
+                            raise Fail("no such project")
+                        use_project(pid)
+                        text, bad = owner_act(action, req)
+                    except Fail as e:
+                        text, bad = e.msg, True
+                    except SystemExit:
+                        text, bad = "that did not work", True
+                    except Exception as e:
+                        text, bad = f"{type(e).__name__}: {e}", True
+                    finally:
+                        ACTING = None
+                text = re.sub(r"^team: ", "", text or "", flags=re.M)
+                self.out(json.dumps(dict(ok=not bad, text=text)).encode(), "application/json", 400 if bad else 200)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            try:
+                if u.path == "/api/stream":
+                    return self.stream(parse_qs(u.query))
+                if u.path == "/api/file":
+                    return self.picture(parse_qs(u.query))
+                if u.path.startswith("/api/artifact/"):
+                    return self.artifact(u.path)
+                if u.path.startswith("/api/"):
+                    data = locked_api(u.path, parse_qs(u.query))
+                    if data is None:
+                        return self.out(b'{"error":"not found"}', "application/json", 404)
+                    return self.out(json.dumps(data).encode(), "application/json")
+                rel = u.path.lstrip("/") or "index.html"
+                f = (dist / rel).resolve()
+                if not str(f).startswith(str(dist.resolve())) or not f.is_file():
+                    f = dist / "index.html"
+                if not f.is_file():
+                    return self.out(b"The dashboard is not built yet: run `npm install` and `npm run build` in ui/.",
+                                    "text/plain", 503)
+                self.out(f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+
+    mimetypes.add_type("text/javascript", ".js")
+    ThreadingHTTPServer.daemon_threads = True
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
+    print(f"team dashboard: http://127.0.0.1:{args.port}  ({'with controls' if CONTROLS else 'read-only'}; Ctrl+C to stop)", flush=True)
+    for p in all_projects():
+        print(f"  {p['name']}: http://127.0.0.1:{args.port}/p/{p['id']}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def _dashboard_up(port):
+    """True if our dashboard answers on the port, False if nothing does, None if something else does."""
+    import socket
+    import urllib.request
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        if s.connect_ex(("127.0.0.1", port)) != 0:
+            return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/projects", timeout=3) as r:
+            return True if isinstance(json.loads(r.read()), list) else None
+    except Exception:
+        return None
+
+
+def cmd_app(args):
+    """Open the dashboard: start its server if it is not running, build the page once if needed."""
+    import webbrowser
+    port = args.port
+    pidfile = HOME / "server.json"
+    if args.stop:
+        info = read_json(pidfile) or {}
+        if pid_alive(info.get("pid")):
+            kill_tree(info["pid"])
+            print("dashboard server stopped")
+        else:
+            print("no dashboard server started by `team app` is running")
+        pidfile.unlink(missing_ok=True)
+        return
+    up = _dashboard_up(port)
+    if up is None:
+        die(f"port {port} is used by another program; pass --port N")
+    if not up:
+        ui = TOOL_DIR / "ui"
+        if not (ui / "dist" / "index.html").exists():
+            npm = shutil.which("npm")
+            if not npm:
+                die("the dashboard has not been built and npm is not installed (install Node 20+, then run this again)")
+            print("Building the dashboard (first run only) ...", flush=True)
+            for step in (["install", "--no-fund", "--no-audit"], ["run", "build"]):
+                if subprocess.run([npm] + step, cwd=str(ui)).returncode != 0:
+                    die("building the dashboard failed; see the output above")
+        HOME.mkdir(parents=True, exist_ok=True)
+        log = open(HOME / "server.log", "ab")
+        cmd = [sys.executable, str(TOOL_DIR / "team.py"), "serve", "--port", str(port)] + (["--read-only"] if args.read_only else [])
+        kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(HOME))
+        if os.name == "nt":
+            try:
+                proc = subprocess.Popen(cmd, creationflags=NO_WINDOW | 0x00000200 | 0x01000000, **kw)
+            except OSError:
+                proc = subprocess.Popen(cmd, creationflags=NO_WINDOW | 0x00000200, **kw)
+        else:
+            proc = subprocess.Popen(cmd, start_new_session=True, **kw)
+        atomic_write(pidfile, json.dumps(dict(pid=proc.pid, port=port, started=time.time())))
+        for _ in range(40):
+            if _dashboard_up(port):
+                break
+            time.sleep(0.25)
+        else:
+            die(f"the server did not come up; see {HOME / 'server.log'}")
+        print(f"dashboard server started (stop it with: team app --stop)")
+    url = f"http://127.0.0.1:{port}" + (f"/p/{args.project}" if getattr(args, "project", None) else "")
+    print(url)
+    if not args.no_browser:
+        webbrowser.open(url)
+
+
+# -------------------------------------------------------------------- main
+
+def main():
+    p = argparse.ArgumentParser(prog="team", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-p", "--project", help="project id")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def text_cmd(name, fn, agent_side=False):
+        s = sub.add_parser(name)
+        s.add_argument("text", nargs="*")
+        s.add_argument("--file")
+        if agent_side:
+            s.add_argument("--as", dest="as_agent")
+        s.set_defaults(fn=fn)
+        return s
+
+    s = sub.add_parser("project")
+    s.add_argument("action", choices=("add", "list", "rules", "set"))
+    s.add_argument("id", nargs="?")
+    s.add_argument("--root")
+    s.add_argument("--name")
+    s.add_argument("--default-model", help="set: model for new Codex agents when the lead names none")
+    s.add_argument("--default-claude-model", help="set: model for new Claude agents when the lead names none")
+    s.add_argument("--default-antigravity-model", help="set: model for new Antigravity agents when the lead names none")
+    s.add_argument("--default-effort", choices=EFFORTS)
+    s.add_argument("--max-running", type=int, help="set: how many agents may run a turn at once")
+    s.add_argument("--token-budget", type=int, help="set: stop starting turns once the project has used this many tokens (0: no limit)")
+    s.add_argument("--turn-timeout", type=float, help="set: stop a turn that runs longer than this many minutes (0: no limit)")
+    s.add_argument("--openspec-dir", help="set: the OpenSpec folder, relative to the project root (default: openspec)")
+    s.add_argument("--backends", help="set: which backends may be used, e.g. codex or codex,claude")
+    s.set_defaults(fn=cmd_project, no_project=True)
+
+    s = sub.add_parser("spawn")
+    s.add_argument("name")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--file")
+    s.add_argument("--role")
+    s.add_argument("--backend", default="codex", choices=BACKENDS)
+    s.add_argument("--cwd")
+    s.add_argument("--model")
+    s.add_argument("--effort", choices=EFFORTS)
+    s.add_argument("--sandbox", default="workspace-write", choices=SANDBOXES)
+    s.add_argument("--network", action="store_true", help="allow network inside the sandbox")
+    s.add_argument("--add-dir", action="append", help="extra writable folder (repeatable)")
+    s.add_argument("--mcp", action="append", help="keep this MCP server from the Codex config enabled")
+    s.add_argument("--group", help="a label to group agents by (a squad, a feature)")
+    s.add_argument("--worktree", nargs="?", const="", metavar="BRANCH",
+                   help="give the agent its own git worktree of the project (branch team/NAME unless named)")
+    s.add_argument("--turn-timeout", type=float, metavar="MIN", help="stop a turn of this agent after this many minutes")
+
+    def handover(s):
+        s.add_argument("--context", action="append", metavar="FILE",
+                       help="a text file handed over as background with the message (repeatable)")
+        s.add_argument("--context-from", action="append", metavar="AGENT[:N]",
+                       help="hand over another agent's last report, or its last N (repeatable)")
+        s.add_argument("--image", action="append", metavar="FILE", help="attach a picture (repeatable)")
+        s.add_argument("--artifact", action="append", metavar="ID_OR_PATH",
+                       help="hand over an artifact: a design, prototype or document as a file or folder, "
+                            "or the id of one already added (repeatable)")
+    handover(s)
+    s.set_defaults(fn=cmd_spawn)
+
+    s = sub.add_parser("send")
+    s.add_argument("name")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--file")
+    handover(s)
+    s.set_defaults(fn=cmd_send)
+    s = sub.add_parser("broadcast", help="the same message to every agent, or to one group")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--file")
+    s.add_argument("--group")
+    s.set_defaults(fn=cmd_broadcast)
+    s = sub.add_parser("model", help="switch the model (and thinking level) of an existing agent; it keeps its thread")
+    s.add_argument("name")
+    s.add_argument("model")
+    s.add_argument("--effort", choices=EFFORTS)
+    s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("answer")
+    s.add_argument("name")
+    s.add_argument("qid")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--file")
+    s.set_defaults(fn=cmd_answer)
+
+    s = sub.add_parser("list")
+    s.add_argument("--group")
+    s.set_defaults(fn=cmd_list)
+    sub.add_parser("status", help="agents, questions, specs, work graphs and tokens on one screen").set_defaults(fn=cmd_status)
+    s = sub.add_parser("inbox")
+    s.add_argument("--peek", action="store_true")
+    s.set_defaults(fn=cmd_inbox)
+    s = sub.add_parser("wait")
+    s.add_argument("--timeout", type=int, default=3000)
+    s.set_defaults(fn=cmd_wait)
+    s = sub.add_parser("log")
+    s.add_argument("name")
+    s.add_argument("--turn", type=int)
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--verbose", action="store_true")
+    s.set_defaults(fn=cmd_log)
+    for n, fn in (("last", cmd_last), ("stop", cmd_stop), ("reset", cmd_reset), ("rm", cmd_rm)):
+        s = sub.add_parser(n)
+        s.add_argument("name")
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("set")
+    s.add_argument("name")
+    s.add_argument("--model")
+    s.add_argument("--effort", choices=EFFORTS)
+    s.add_argument("--sandbox", choices=SANDBOXES)
+    s.add_argument("--cwd")
+    s.add_argument("--role")
+    s.add_argument("--group")
+    s.add_argument("--turn-timeout", type=float, metavar="MIN")
+    s.add_argument("--network", choices=("on", "off"))
+    s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("memory")
+    s.add_argument("name")
+    s.add_argument("--add")
+    s.set_defaults(fn=cmd_memory)
+    s = sub.add_parser("spec", help="OpenSpec changes and specs: init, list, show, new, task, stage, assign, claim, validate, archive")
+    s.add_argument("action")
+    s.add_argument("names", nargs="*")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--type", choices=("change", "spec"))
+    s.add_argument("--title")
+    s.add_argument("--why")
+    s.add_argument("--what", action="append", help="new: one thing that changes (repeatable)")
+    s.add_argument("--capability", action="append", help="new: a capability it adds or changes (repeatable)")
+    s.add_argument("--task", action="append", help="new: an implementation task (repeatable)")
+    s.add_argument("--assign", metavar="AGENT", help="new: who owns it")
+    s.add_argument("--undo", action="store_true", help="task: untick")
+    s.add_argument("--force", action="store_true", help="archive: even with unticked tasks or missing requirements")
+    s.add_argument("--note")
+    s.add_argument("--as", dest="as_agent")
+    s.set_defaults(fn=cmd_spec)
+    s = sub.add_parser("dag", help="work graphs: new, add, link, unlink, rm, set, done, retry, skip, claim, show, list, next, start, pause")
+    s.add_argument("action")
+    s.add_argument("names", nargs="*")
+    s.add_argument("-g", "--graph", help='graph id (default "main")')
+    s.add_argument("--title")
+    s.add_argument("--desc")
+    s.add_argument("--file", help="add: the task's brief; new: a graph as JSON ({title, nodes: [{id, title, deps, agent, ...}]})")
+    s.add_argument("--dep", action="append", help="add: a task that must be done first (repeatable)")
+    s.add_argument("--agent", help="the agent that does the task")
+    s.add_argument("--spec", help="the OpenSpec change the task implements")
+    s.add_argument("--retries", type=int, help="times to retry a failed turn")
+    s.add_argument("--status", choices=NODE_STATUS)
+    s.add_argument("--note")
+    s.add_argument("--result")
+    s.add_argument("--auto-accept", action="store_true", help="new: a finished turn makes its task done without the lead's check")
+    s.add_argument("--from-spec", metavar="CHANGE", help="new: one task per task group of this OpenSpec change")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--as", dest="as_agent")
+    s.add_argument("--backend", choices=BACKENDS, help="how to create the task's agent if it does not exist yet")
+    s.add_argument("--model")
+    s.add_argument("--effort", choices=EFFORTS)
+    s.add_argument("--sandbox", choices=SANDBOXES)
+    s.add_argument("--role")
+    s.add_argument("--cwd")
+    s.add_argument("--network", action="store_true")
+    s.add_argument("--group")
+    s.add_argument("--worktree", nargs="?", const=True, metavar="BRANCH")
+    s.add_argument("--turn-timeout", type=float, metavar="MIN")
+    s.add_argument("--artifact", action="append", metavar="ID_OR_PATH", help="add: an artifact its agent gets with the brief")
+    s.set_defaults(fn=cmd_dag)
+    s = sub.add_parser("artifact", help="designs, prototypes and documents to hand to agents: add, list, show, rm")
+    s.add_argument("action")
+    s.add_argument("names", nargs="*")
+    s.add_argument("--name", help="add: its id (default: from the file or folder name)")
+    s.add_argument("--title")
+    s.add_argument("--note", help="add: what the agent should know about it")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_artifact)
+    s = sub.add_parser("mcp", help="the MCP server with these commands as tools (stdio); `team mcp config` shows how to add it")
+    s.add_argument("action", nargs="?", default="serve", choices=("serve", "config"))
+    s.set_defaults(fn=cmd_mcp, no_project=True)
+    s = sub.add_parser("skill")
+    s.add_argument("action", choices=("show", "install"))
+    s.add_argument("--dir", help="install into this project instead of the user's skill folders")
+    s.set_defaults(fn=cmd_skill, no_project=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--port", type=int, default=8790)
+    s.add_argument("--read-only", action="store_true", help="a dashboard that only shows: no controls")
+    s.set_defaults(fn=cmd_serve, no_project=True)
+    s = sub.add_parser("app", help="open the dashboard, starting its server if needed")
+    s.add_argument("--port", type=int, default=8790)
+    s.add_argument("--stop", action="store_true", help="stop the server that `team app` started")
+    s.add_argument("--read-only", action="store_true", help="start the dashboard without controls")
+    s.add_argument("--no-browser", action="store_true")
+    s.set_defaults(fn=cmd_app, no_project=True)
+
+    s = text_cmd("ask", cmd_ask, agent_side=True)
+    s.add_argument("--wait", type=int, default=0, help="seconds to wait for the answer")
+    text_cmd("note", cmd_note, agent_side=True)
+    text_cmd("remember", cmd_remember, agent_side=True)
+    s = sub.add_parser("tell")
+    s.add_argument("to")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--file")
+    s.add_argument("--as", dest="as_agent")
+    s.set_defaults(fn=cmd_tell)
+    s = sub.add_parser("agents")
+    s.add_argument("--as", dest="as_agent")
+    s.set_defaults(fn=cmd_agents)
+    s = sub.add_parser("whoami")
+    s.add_argument("--as", dest="as_agent")
+    s.set_defaults(fn=cmd_whoami)
+    s = sub.add_parser("_run")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("_detach")
+    s.add_argument("name")
+    s.set_defaults(fn=lambda a: None if runner_pid(a.name) else spawn_runner(a.name, dict(os.environ)))
+
+    args = p.parse_args()
+    if not getattr(args, "no_project", False):
+        resolve_project(args.project)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

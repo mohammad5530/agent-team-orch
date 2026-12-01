@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Shell shim (Git Bash, WSL, macOS): tools/team/team <command>
+exec "${TEAM_PYTHON:-python}" "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/team.py" "$@"
