@@ -1043,6 +1043,7 @@ def antigravity_cmd(a):
     # this run only. In headless mode anything that would ask is refused, so what is not allowed
     # below does not happen.
     allow, deny = ["mcp(team/*)", "command(team)", f"read_file({artifacts_dir()})"], []
+    allow += [f"read_file({d})" for d in a.get("read_dirs") or []]     # read, never write: deny rules below still apply
     if a["sandbox"] == "read-only":
         allow.append(agy_read_rule())
         deny.append("write_file(*)")
@@ -1525,7 +1526,8 @@ def make_worktree(name, branch=None):
 
 def create_agent(name, text, backend="codex", role="", cwd=None, model=None, effort=None,
                  sandbox="workspace-write", network=False, add_dirs=(), mcp=(), group="", worktree=None,
-                 turn_timeout=None, context=None, images=None, node=None, artifacts=None, rules=None, limits=None):
+                 turn_timeout=None, context=None, images=None, node=None, artifacts=None, rules=None, limits=None,
+                 read_dirs=()):
     """Register an agent and give it its first brief. Dies with a message if it cannot."""
     if not NAME_RE.match(name or ""):
         die("agent names are lowercase letters, digits and dashes (max 31)")
@@ -1545,13 +1547,18 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
             f"(change with: team project set {PROJECT} --backends ...)")
     if cwd and not Path(cwd).resolve().is_dir():
         die(f"working directory does not exist: {Path(cwd).resolve()}")
+    read_dirs = [str(Path(d).resolve()) for d in (read_dirs or [])]
+    for d in read_dirs:
+        if not Path(d).is_dir():
+            die(f"read-only folder does not exist: {d}")
     why = policy_refusal(sandbox, network, model or (proj.get("default_models") or {}).get(backend), new_agent=True)
     if why:
         refuse_or_ask(why, f"{actor()} wants to start the agent {name} ({backend}, {sandbox}{', with network' if network else ''})",
                       dict(do="spawn", name=name, text=text, context=context, images=images, artifacts=artifacts, node=node,
                            options=dict(backend=backend, role=role, cwd=str(cwd) if cwd else None, model=model, effort=effort,
                                         sandbox=sandbox, network=bool(network), add_dirs=list(add_dirs or []), mcp=list(mcp or []),
-                                        group=group, worktree=worktree, turn_timeout=turn_timeout, rules=rules, limits=limits)))
+                                        group=group, worktree=worktree, turn_timeout=turn_timeout, rules=rules, limits=limits,
+                                        read_dirs=read_dirs)))
     if worktree is not None:
         cwd = make_worktree(name, worktree or None)
     cwd = Path(cwd or proj["root"]).resolve()
@@ -1570,6 +1577,8 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
         a["turn_timeout"] = turn_timeout
     if limits:
         a["limits"] = limits
+    if read_dirs:
+        a["read_dirs"] = read_dirs
     save_agent(a)
     if rules and rules.strip():
         atomic_write(agent_rules_path(name), rules.strip() + "\n")
@@ -1591,8 +1600,9 @@ def cmd_spawn(args):
     a = create_agent(args.name, text, backend=args.backend, role=args.role, cwd=args.cwd, model=args.model,
                      effort=args.effort, sandbox=args.sandbox, network=args.network, add_dirs=args.add_dir,
                      mcp=args.mcp, group=args.group, worktree=args.worktree, turn_timeout=args.turn_timeout,
-                     context=context, images=images, artifacts=arts, rules=rules, limits=limits)
-    extra = (f", {len(context)} context item(s)" if context else "") + (f", {len(images)} image(s)" if images else "") \
+                     context=context, images=images, artifacts=arts, rules=rules, limits=limits,
+                     read_dirs=g("read_dir"))
+    extra =(f", {len(context)} context item(s)" if context else "") + (f", {len(images)} image(s)" if images else "") \
         + (f", artifact(s) {', '.join(arts)}" if arts else "")
     print(f"spawned {a['name']} ({a['backend']}, {a['sandbox']}, cwd {a['cwd']}{extra}). Follow with: team wait")
     dag_advance()
@@ -2270,13 +2280,23 @@ def cmd_set(args):
         a["cwd"] = str(p)
     if getattr(args, "network", None):
         a["network"] = args.network == "on"
+    if getattr(args, "no_read_dirs", False):
+        a.pop("read_dirs", None)
+    for d in getattr(args, "read_dir", None) or []:
+        # Folders the agent may read but not write. Codex already reads anywhere in its sandbox;
+        # Antigravity refuses reads outside its workspace in headless mode unless a rule allows them.
+        p = Path(d).resolve()
+        if not p.is_dir():
+            die(f"no such directory: {p}")
+        if str(p) not in a.setdefault("read_dirs", []):
+            a["read_dirs"].append(str(p))
     now = (model_label(a), a.get("effort"))
     if now != was:                   # shown in the agent's chat as "model switched"
         a.setdefault("model_changes", []).append(
             dict(ts=time.time(), model_from=was[0], model_to=now[0], effort_from=was[1], effort_to=now[1]))
     save_agent(a)
     print(json.dumps({k: a.get(k) for k in ("name", "role", "group", "backend", "model", "effort", "sandbox",
-                                           "network", "cwd", "turn_timeout")}, indent=2))
+                                           "network", "cwd", "turn_timeout", "read_dirs")}, indent=2))
     if active_turn(args.name):
         print("(a turn is running: the change applies from the next turn)")
 
@@ -5654,6 +5674,8 @@ def cli_parser():
     s.add_argument("--sandbox", default="workspace-write", choices=SANDBOXES)
     s.add_argument("--network", action="store_true", help="allow network inside the sandbox")
     s.add_argument("--add-dir", action="append", help="extra writable folder (repeatable)")
+    s.add_argument("--read-dir", action="append", metavar="DIR",
+                   help="a folder the agent may read but not write (repeatable; Antigravity needs it outside its workspace)")
     s.add_argument("--mcp", action="append", help="keep this MCP server from the Codex config enabled")
     s.add_argument("--group", help="a label to group agents by (a squad, a feature)")
     s.add_argument("--worktree", nargs="?", const="", metavar="BRANCH",
@@ -5762,6 +5784,9 @@ def cli_parser():
     s.add_argument("--group")
     s.add_argument("--turn-timeout", type=float, metavar="MIN")
     s.add_argument("--network", choices=("on", "off"))
+    s.add_argument("--read-dir", action="append", metavar="DIR",
+                   help="a folder the agent may read but not write (repeatable; Antigravity needs it outside its workspace)")
+    s.add_argument("--no-read-dirs", action="store_true", help="remove every read-only folder")
     s.set_defaults(fn=cmd_set)
     s = sub.add_parser("memory")
     s.add_argument("name")

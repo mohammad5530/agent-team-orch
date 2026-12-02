@@ -201,6 +201,7 @@ chat).
 | `--model`, `--effort` | Fit the model to the task: the strongest only for hard work, a cheaper one for routine and bulk work. Never leave it to the CLI's own default. Project defaults: `team project set ID --default-model M --default-claude-model M --default-antigravity-model M --default-effort E` |
 | `--worktree [BRANCH]` | Its own git worktree of the project (branch `team/NAME` unless named), outside the repository |
 | `--cwd DIR`, `--add-dir DIR` | Another working folder; extra writable folders |
+| `--read-dir DIR` | A folder the agent may read but not write. Antigravity needs it for anything outside its workspace, because a headless run refuses those reads. Change later with `team set NAME --read-dir DIR` or `--no-read-dirs` |
 | `--group NAME` | A label for a squad or a feature |
 | `--turn-timeout MIN` | Stops a turn of this agent that runs longer |
 
@@ -474,7 +475,7 @@ or run `team reset NAME` before resending if the thread has grown very large.
 | What you see | What to do |
 | --- | --- |
 | `TURN n FAILED` | `team log NAME`. Fix the cause (a missing file, a wrong model id, a permission), then `team send NAME "..."`; `team reset NAME` first if the thread is confused |
-| An Antigravity turn "stopped: its permissions do not allow" | It tried something its sandbox forbids. Tell it what to avoid, or `team set NAME --sandbox workspace-write` |
+| An Antigravity turn "stopped: its permissions do not allow" | It tried something its sandbox forbids. If it was reading a folder outside its workspace, `team set NAME --read-dir DIR`. Otherwise tell it what to avoid, or `team set NAME --sandbox workspace-write` |
 | `GUARDRAIL` in the inbox: an agent tripped a limit | `team log NAME`. If something changed that should not have, undo it or have it undone; then tighten the rule, the limit or the folder. Do not accept its task until you have looked |
 | "has used its token budget" or "has had its N turns" | Decide whether it has earned more: `team limit NAME --token-budget N` (or `--max-turns N`), then `team send` |
 | "the owner's policy does not allow ..." | It is filed as a request. Wait for the owner's decision in the inbox; do not retry it another way |
