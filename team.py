@@ -2292,6 +2292,14 @@ def cmd_set(args):
             die(f"no such directory: {p}")
         if str(p) not in a.setdefault("read_dirs", []):
             a["read_dirs"].append(str(p))
+    for d in getattr(args, "add_dir", None) or []:
+        # Extra writable folders, as at spawn. A worktree's shared git folder lives outside the worktree,
+        # so an agent that must commit in a worktree needs it here (Codex blocks it otherwise).
+        p = Path(d).resolve()
+        if not p.is_dir():
+            die(f"no such directory: {p}")
+        if str(p) not in a.setdefault("add_dirs", []):
+            a["add_dirs"].append(str(p))
     now = (model_label(a), a.get("effort"))
     if now != was:                   # shown in the agent's chat as "model switched"
         a.setdefault("model_changes", []).append(
@@ -6114,6 +6122,8 @@ def cli_parser():
     s.add_argument("--read-dir", action="append", metavar="DIR",
                    help="a folder the agent may read but not write (repeatable; Antigravity needs it outside its workspace)")
     s.add_argument("--no-read-dirs", action="store_true", help="remove every read-only folder")
+    s.add_argument("--add-dir", action="append", metavar="DIR",
+                   help="an extra writable folder (repeatable), for example a worktree's shared git folder so the agent can commit")
     s.set_defaults(fn=cmd_set)
     s = sub.add_parser("memory")
     s.add_argument("name")
