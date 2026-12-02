@@ -3615,11 +3615,16 @@ def reserve_graph_tasks(gid, only):
                 elif who not in RESERVED and (who in agents or creates_agents):
                     if g.get("autopilot") or (only and g["id"] == gid and n["id"] == only):
                         ready.append((g, n))
+        # An exclusive task (a recording window, a Linux lane) runs alone among agents that write: read-only agents
+        # (reviewers, researchers) build nothing, so they keep working while it waits for its turn and while it runs.
+        sandbox = {a["name"]: a.get("sandbox") for a in all_agents()}
+        writes = lambda n: sandbox.get(n.get("agent")) != "read-only"
         if any(n.get("exclusive") for n in running):
-            return [], creates_agents
+            ready = [(g, n) for g, n in ready if not writes(n)]
         exclusive = next(((g, n) for g, n in ready if n.get("exclusive")), None)
         if exclusive:
-            ready = [] if running else [exclusive]
+            readers = [(g, n) for g, n in ready if not writes(n)]
+            ready = readers + ([] if any(writes(n) for n in running) else [exclusive])
         if only:
             ready = [(g, n) for g, n in ready if g["id"] == gid and n["id"] == only]
 
