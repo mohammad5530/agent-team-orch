@@ -294,7 +294,9 @@ team spec validate [ID]                         # format check (also runs `opens
 team spec assign ID AGENT                       # who has it ("-" for nobody); agents can `team spec claim ID`
 team spec task ID 1.2 [--undo]                  # tick a task
 team spec stage ID backlog|in_progress|in_review|in_qa|done|auto [--note TEXT]
-team spec archive ID [--force]                  # merge into the specs and close (needs the openspec CLI)
+team spec update ID --why "Revised reason" --task "First task" --task "Second task"
+team spec archive ID [--force]                  # lead or owner merges and archives (needs the openspec CLI)
+team spec retire ID --note "Superseded by another change"
 ```
 
 - A change's stage **follows its tasks** until somebody places it by hand:
@@ -310,6 +312,17 @@ team spec archive ID [--force]                  # merge into the specs and close
   and THEN). `team spec validate` says what is missing.
 - The `spec_create` MCP tool takes requirements and scenarios as data, so
   a whole valid change can be created in one call.
+- Use `spec_update` with the same fields as `spec_create` to amend an open
+  change. Supply only the proposal fields and capability deltas you want
+  to replace. For each capability in `requirements`, send its complete
+  delta. The CLI accepts the same requirement objects as a JSON array
+  via `--requirements FILE` on `new` or `update`. When changing tasks,
+  supply the whole list. The update keeps the stage, assignee and ticks
+  for tasks with the same text. Run `team spec validate ID` to check the
+  result.
+- Ask the lead to archive or retire a change. Only the lead and owner
+  can do either. Retiring removes the change from the board and keeps
+  its files under `openspec/retired/` without merging the requirements.
 - The board shows who is on each change: the agent that has it, agents
   with graph tasks for it, agents that ticked its tasks, and who is
   working on it this minute.
@@ -402,8 +415,8 @@ with you and the owner's word.
   the command for Claude Code, Codex and Antigravity. Then everything here
   is a tool call: `team_status`, `team_spawn`, `team_send`, `team_answer`,
   `team_wait`, `team_inbox`, `team_last`, `team_log`, `team_stop`,
-  `team_broadcast`, `spec_list`, `spec_show`, `spec_create`, `spec_task`,
-  `spec_stage`, `spec_assign`, `spec_validate`, `spec_archive`,
+  `team_broadcast`, `spec_list`, `spec_show`, `spec_create`, `spec_update`,
+  `spec_task`, `spec_stage`, `spec_assign`, `spec_validate`, `spec_archive`, `spec_retire`,
   `dag_create`, `dag_add_node`, `dag_update_node`, `dag_link`, `dag_show`,
   `dag_start`, `dag_pause`, `artifact_add`, `artifact_list`,
   `artifact_show`, `team_rules`, `team_limits`, `team_policy`,
@@ -413,7 +426,7 @@ with you and the owner's word.
   it again.
 - **Agents get it by themselves** on every backend, as the server `team`,
   with the agent's tools (`team_ask`, `team_note`, `team_tell`,
-  `spec_show`, `spec_task`, `dag_show`, `dag_update_node` ...). An agent
+  `spec_show`, `spec_update`, `spec_task`, `dag_show`, `dag_update_node` ...). An agent
   whose CLI does not list them (some Claude Code builds do not load MCP
   tools in headless mode) uses the shell commands; both do the same.
 

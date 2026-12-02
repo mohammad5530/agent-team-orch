@@ -50,11 +50,14 @@ Lead commands
   team skill install [--dir PROJECT]           make that guide findable by Claude Code and Codex
 
 Specs (OpenSpec, in the project's openspec/ folder; the lead and agents both use these)
-  team spec init | list | show ID | validate [ID] | archive ID
-  team spec new ID [--title T] [--why TEXT] [--what TEXT]... [--capability CAP]... [--task TEXT]...
+  team spec init | list | show ID | validate [ID]
+  team spec new|update ID [--title T] [--why TEXT] [--what TEXT]... [--capability CAP]...
+                          [--task TEXT]... [--requirements FILE]
   team spec task ID TASK [--undo]              tick a task of a change (the board follows)
   team spec stage ID backlog|in_progress|in_review|in_qa|done|auto [--note TEXT]
   team spec assign ID AGENT | team spec claim ID
+  team spec archive ID [--force]               lead or owner merges the requirements and archives the change
+  team spec retire ID --note TEXT              lead or owner removes the change from the board without merging
 
 Work graphs (a DAG of tasks with dependencies; -g GRAPH, default "main")
   team dag new [--title T] [--auto-accept] [--file GRAPH.json | --from-spec CHANGE]
@@ -150,10 +153,11 @@ def age(t):
     return f"{s // 86400}d"
 
 
-def atomic_write(path, text):
+def atomic_write(path, text, newline=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
+    with tmp.open("w", encoding="utf-8", newline=newline) as f:
+        f.write(text)
     for _ in range(20):
         try:
             os.replace(tmp, path)
@@ -163,22 +167,27 @@ def atomic_write(path, text):
     os.replace(tmp, path)
 
 
-def write_same_newlines(path, text):
+def write_same_newlines(path, text, atomic=False):
     """Rewrite a file in the project's repository without changing its line endings."""
     try:
         crlf = b"\r\n" in path.read_bytes()[:4096]
     except OSError:
         crlf = False
+    newline = "\r\n" if crlf else "\n"
+    if atomic:
+        atomic_write(path, text, newline=newline)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\r\n" if crlf else "\n") as f:
+    with open(path, "w", encoding="utf-8", newline=newline) as f:
         f.write(text)
 
 
 class locked:
     """A short lock across processes around one read-change-write of a state file."""
 
-    def __init__(self, path):
+    def __init__(self, path, stale_after=20):
         self.lock = path.with_name(path.name + ".lock")
+        self.stale_after = stale_after
 
     def __enter__(self):
         self.lock.parent.mkdir(parents=True, exist_ok=True)
@@ -189,7 +198,7 @@ class locked:
                 return self
             except (FileExistsError, PermissionError):
                 try:                 # left behind by a process that died
-                    if time.time() - self.lock.stat().st_mtime > 20:
+                    if time.time() - self.lock.stat().st_mtime > self.stale_after:
                         self.lock.unlink()
                 except OSError:
                     pass
@@ -2262,7 +2271,8 @@ def spec_workers(changes):
 
 
 def _spec_id_ok(sid):
-    return bool(sid) and all(SPEC_ID_RE.match(x) for x in sid.split("/"))
+    return bool(sid) and all(SPEC_ID_RE.fullmatch(x) and not (os.name == "nt" and x.endswith("."))
+                             for x in sid.split("/"))
 
 
 def spec_detail(kind, sid):
@@ -2296,10 +2306,10 @@ def specs_sig():
     return hash(tuple(sorted(parts)))
 
 
-def spec_set(cid, note="", seen=None, **changes):
+def spec_set(cid, note="", seen=None, path=None, **changes):
     """Record where a change is on the board or who has it, with a line of history.
     `seen` is history only: a move that happened by itself, such as a stage that followed the tasks."""
-    path = spec_state_path(cid)
+    path = path or spec_state_path(cid)
     with locked(path):
         st = read_json(path, {}) or {}
         entry = dict(ts=time.time(), by=actor(), note=note or "", **(seen or {}))
@@ -2316,7 +2326,8 @@ def spec_set(cid, note="", seen=None, **changes):
 
 def open_change(cid):
     d = spec_root() / "changes" / (cid or "")
-    if not cid or not SPEC_ID_RE.match(cid) or cid == "archive" or not d.is_dir():
+    if (not _spec_id_ok(cid) or "/" in cid or cid.lower() == "archive" or not d.is_dir()
+            or d.resolve() != d.parent.resolve() / cid):
         die(f"no open change {cid!r} under {spec_root() / 'changes'} (see: team spec list)")
     return d
 
@@ -2356,7 +2367,7 @@ def _steps(steps):
 def delta_text(reqs, new_capability=True, purpose=""):
     """A delta spec file from requirements given as data: [{name, text, scenarios: [{name, steps}], op}]."""
     out = []
-    if new_capability:
+    if new_capability or purpose:
         out += ["## Purpose", "", purpose or "<!-- One or two sentences on what this capability is for. -->", ""]
     for op in ("ADDED", "MODIFIED", "REMOVED"):
         rs = [r for r in reqs if (r.get("op") or "ADDED").upper() == op]
@@ -2370,6 +2381,42 @@ def delta_text(reqs, new_capability=True, purpose=""):
     return "\n".join(out).rstrip() + "\n"
 
 
+def spec_capabilities(capabilities, requirements):
+    if not isinstance(requirements, (list, tuple)) or any(
+            not isinstance(r, dict) for r in requirements):
+        die("requirements must be a JSON array of requirement objects (see: spec_create)")
+    caps = list(capabilities or [])
+    caps.extend(r["capability"] for r in requirements if r.get("capability"))
+    for c in caps:
+        if not isinstance(c, str) or not _spec_id_ok(c):
+            die(f"capability names are kebab-case paths such as user-auth or identity/user-auth, not {c!r}")
+    return list(dict.fromkeys(caps))
+
+
+def spec_capability_text(root, caps):
+    new, modified = [], []
+    for c in caps:
+        if (root / "specs" / c / "spec.md").is_file():
+            modified.append(f"- `{c}`: <!-- which requirements change -->")
+        else:
+            new.append(f"- `{c}`: <!-- what it covers -->")
+    return "\n".join(["### New Capabilities", "\n".join(new) or "<!-- none -->", "",
+                      "### Modified Capabilities", "\n".join(modified) or "<!-- none -->"])
+
+
+def spec_tasks_text(tasks, previous=""):
+    from collections import Counter
+    done = Counter(t["text"] for g in parse_tasks(previous)["groups"] for t in g["tasks"] if t["done"])
+    lines = ["# Tasks", "", "## 1. Implementation", ""]
+    for i, text in enumerate(tasks, 1):
+        task_text = _no_comments(text).strip()
+        tick = done[task_text] > 0
+        if tick:
+            done[task_text] -= 1
+        lines.append(f"- [{'x' if tick else ' '}] 1.{i} {text}")
+    return "\n".join(lines) + "\n"
+
+
 def spec_scaffold(cid, title="", why="", what=(), capabilities=(), tasks=(), requirements=()):
     """Create a change folder in the OpenSpec layout. Returns (folder, files written, what is still to write)."""
     root = spec_root()
@@ -2380,11 +2427,8 @@ def spec_scaffold(cid, title="", why="", what=(), capabilities=(), tasks=(), req
     d = root / "changes" / cid
     if d.exists():
         die(f"change {cid!r} already exists: {d}")
-    reqs = list(requirements or [])
-    caps = list(dict.fromkeys(list(capabilities or []) + [r["capability"] for r in reqs if r.get("capability")]))
-    for c in caps:
-        if not _spec_id_ok(c):
-            die(f"capability names are kebab-case paths such as user-auth or identity/user-auth, not {c!r}")
+    reqs = requirements or []
+    caps = spec_capabilities(capabilities, reqs)
     known = {c: (root / "specs" / c / "spec.md").is_file() for c in caps}
     written, todo = [], []
 
@@ -2393,19 +2437,14 @@ def spec_scaffold(cid, title="", why="", what=(), capabilities=(), tasks=(), req
         written.append(rel)
     put(".openspec.yaml", f"schema: spec-driven\ncreated: {time.strftime('%Y-%m-%d')}\n"
         + ("" if caps else "# skip_specs: true   # only when no requirement changes (refactor, tooling, docs)\n"))
-    new_caps = [c for c in caps if not known[c]] or None
-    old_caps = [c for c in caps if known[c]] or None
     bullets = "\n".join(f"- {w}" for w in what) if what else "<!-- What will change. Mark breaking changes with **BREAKING**. -->"
     put("proposal.md", "\n".join([
         f"# {title or cid.replace('-', ' ').capitalize()}", "", "## Why", "",
         why or "<!-- One or two sentences: the problem or opportunity, and why now. -->", "",
-        "## What Changes", "", bullets, "", "## Capabilities", "", "### New Capabilities",
-        "\n".join(f"- `{c}`: <!-- what it covers -->" for c in new_caps) if new_caps else "<!-- none -->", "",
-        "### Modified Capabilities",
-        "\n".join(f"- `{c}`: <!-- which requirements change -->" for c in old_caps) if old_caps else "<!-- none -->", "",
+        "## What Changes", "", bullets, "", "## Capabilities", "", spec_capability_text(root, caps), "",
         "## Impact", "", "<!-- Affected code, APIs, dependencies or systems. -->", ""]))
     if tasks:
-        put("tasks.md", "# Tasks\n\n## 1. Implementation\n\n" + "".join(f"- [ ] 1.{i} {t}\n" for i, t in enumerate(tasks, 1)))
+        put("tasks.md", spec_tasks_text(tasks))
     else:
         todo.append("tasks.md (`## 1. Group` headings and `- [ ] 1.1 task` lines)")
     for c in caps:
@@ -2419,6 +2458,123 @@ def spec_scaffold(cid, title="", why="", what=(), capabilities=(), tasks=(), req
         todo.append("specs/<capability>/spec.md for every capability whose behaviour changes "
                     "(or `skip_specs: true` in .openspec.yaml)")
     return d, written, todo
+
+
+def spec_update(cid, title=None, why=None, what=None, capabilities=None, tasks=None, requirements=None):
+    """Amend only the supplied parts of a change, leaving other Markdown in place."""
+    d = open_change(cid)
+    root = spec_root()
+    before = read_change(d, full=True)
+    requirements = [] if requirements is None else requirements
+    declared = spec_capabilities(capabilities, requirements)
+    caps = declared
+    if not caps:
+        caps = [dl["capability"] for dl in before["deltas"]]
+        if not caps:
+            caps = re.findall(r"^[ \t]*-\s+`([^`]+)`\s*:", md_section(before["proposal"], "Capabilities"), re.M)
+    deltas = {}
+    for r in requirements:
+        c = r.get("capability") or (caps[0] if len(caps) == 1 else None)
+        if not c or not _spec_id_ok(c):
+            die("name a capability for each requirement, or supply a single capability for the change")
+        if (r.get("op") or "ADDED").upper() not in ("ADDED", "MODIFIED", "REMOVED"):
+            die("requirement operations must be ADDED, MODIFIED or REMOVED")
+        deltas.setdefault(c, []).append(r)
+
+    edits, fields = {}, []
+    proposal = before["proposal"]
+    if title is not None:
+        proposal, count = re.subn(r"^#[ \t]+[^\n]*", lambda _: f"# {title}", proposal, count=1, flags=re.M)
+        if not count:
+            proposal = f"# {title}\n\n" + proposal
+        fields.append("title")
+    sections = {
+        "Why": why,
+        "What Changes": None if what is None else "\n".join(f"- {w}" for w in what),
+        "Capabilities": None if capabilities is None else spec_capability_text(root, declared),
+    }
+    for heading, body in sections.items():
+        if body is None:
+            continue
+        section = f"## {heading}\n\n{body.strip()}"
+        pattern = rf"^##[ \t]+{re.escape(heading)}[ \t]*$.*?(?=^##[ \t]+|\Z)"
+        proposal, count = re.subn(pattern, lambda m: section + ("\n\n" if m.end() < len(proposal) else "\n"),
+                                  proposal, count=1, flags=re.M | re.S | re.I)
+        if not count:
+            proposal = (proposal.rstrip() + "\n\n" if proposal else "") + section + "\n"
+        fields.append(heading)
+    if proposal != before["proposal"]:
+        edits[d / "proposal.md"] = proposal
+    if tasks is not None:
+        edits[d / "tasks.md"] = spec_tasks_text(tasks, before["tasks_md"])
+        fields.append("tasks")
+    for c, reqs in deltas.items():
+        f = d / "specs" / c / "spec.md"
+        edits[f] = delta_text(reqs, new_capability=not (root / "specs" / c / "spec.md").is_file(),
+                              purpose=md_section(read_text(f), "Purpose"))
+        fields.append(f"requirements for {c}")
+    if not fields:
+        die("supply proposal fields, tasks or requirements to: team spec update ID")
+
+    previous = {}
+    for f, body in edits.items():
+        if not f.resolve().is_relative_to(d.resolve()):
+            die(f"cannot update a path outside the change: {f}")
+        if read_text(f) != body:
+            previous[f] = f.read_bytes() if f.exists() else None
+    if not previous:
+        print(f"{cid} already matches the requested update")
+        return
+
+    writes = []
+    try:
+        for f in previous:
+            write_same_newlines(f, edits[f], atomic=True)
+            writes.append(f)
+        now = read_change(d)
+        stage = {"stage": before["stage"]} if now["stage"] != before["stage"] else {}
+        note = "updated " + ", ".join(fields)
+        probs = spec_problems(d)
+        spec_set(cid, note=note, **stage)
+    except OSError:
+        for f in reversed(writes):
+            if previous[f] is None:
+                f.unlink()
+            else:
+                f.write_bytes(previous[f])
+        raise
+    print(f"{cid}: {note}")
+    if probs:
+        print("  still to address:\n" + "\n".join(f"    - {p}" for p in probs))
+    tell_lead("spec", change=cid, stage=before["stage"], text=f"{cid}: {note}")
+
+
+def spec_retire(cid, note):
+    d = open_change(cid)
+    if not note or not note.strip():
+        die("usage: team spec retire CHANGE --note TEXT")
+    retired = spec_root() / "retired"
+    retired.mkdir(exist_ok=True)
+    # Include the time so a reused id can be retired again on the same day.
+    record = retired / f"{time.strftime('%Y-%m-%d')}-{time.time_ns()}-{cid}"
+    state = spec_state_path(cid)
+    record_state = state.parent / "retired" / f"{record.name}.json"
+    record_state.parent.mkdir(parents=True, exist_ok=True)
+    d.rename(record)
+    moved = False
+    try:
+        if state.exists():
+            state.rename(record_state)
+            moved = True
+        spec_set(cid, path=record_state, note=f"retired: {note.strip()}")
+    except OSError:
+        if moved:
+            record_state.rename(state)
+        record.rename(d)
+        raise
+    text = f"{cid} was retired: {note.strip()}"
+    print(f"{text}\n  record: {record}\n  history: {record_state}")
+    tell_lead("spec", change=cid, text=text)
 
 
 def spec_tick(cid, task_id, done=True):
@@ -2491,7 +2647,26 @@ def stage_label(s):
     return dict(STAGES).get(s, s)
 
 
+SPEC_CLOSE_TOOLS = {"spec_archive": "archive", "spec_retire": "retire"}
+
+
+def spec_lead_only(action):
+    return f"only the lead or owner can {action} a change. Ask the lead to {action} it."
+
+
 def cmd_spec(args):
+    act, names = args.action, args.names
+    if os.environ.get("TEAM_AGENT") and act in SPEC_CLOSE_TOOLS.values():
+        die(spec_lead_only(act))
+    if (act in ("new", "update", "task", "stage", "assign", "claim", "archive", "retire")
+            and names and SPEC_ID_RE.fullmatch(names[0])):
+        # Serialize edits, task ticks and closing the same change. OpenSpec archive can take 180 seconds.
+        with locked(spec_state_path(names[0]).with_suffix(".edit"), stale_after=200):
+            return cmd_spec_action(args)
+    return cmd_spec_action(args)
+
+
+def cmd_spec_action(args):
     act, names = args.action, list(args.names or [])
     root = spec_root()
     if act == "init":
@@ -2554,12 +2729,25 @@ def cmd_spec(args):
             if x["draft"] and not x["archived"]:
                 print("\n(draft: " + "; ".join(spec_problems(Path(x["path"]))[:6]) + ")")
         return
-    if act == "new":
+    if act in ("new", "update"):
         if not names:
-            die("give the change an id: team spec new add-login --title ... --why ...")
+            die(f"give the change an id: team spec {act} add-login --title ... --why ...")
+        requirements = getattr(args, "requirements", None)
+        if getattr(args, "requirements_file", None):
+            try:
+                requirements = json.loads(Path(args.requirements_file).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as e:
+                die(f"could not read requirements from {args.requirements_file}: {e}")
+            if not isinstance(requirements, list):
+                die("requirements must be a JSON array of requirement objects (see: spec_create)")
+        if act == "update":
+            if args.assign is not None:
+                die("update preserves the assignee. Use: team spec assign CHANGE AGENT")
+            return spec_update(names[0], title=args.title, why=args.why, what=args.what,
+                               capabilities=args.capability, tasks=args.task, requirements=requirements)
         d, written, todo = spec_scaffold(names[0], title=args.title or "", why=args.why or "", what=args.what or [],
                                          capabilities=args.capability or [], tasks=args.task or [],
-                                         requirements=getattr(args, "requirements", None) or [])
+                                         requirements=requirements or [])
         if args.assign:
             spec_set(names[0], note="created", assignee=args.assign)
         print(f"created change {names[0]}: {d}\n  wrote: {', '.join(written)}")
@@ -2642,7 +2830,11 @@ def cmd_spec(args):
         spec_set(names[0], note="archived", stage=None)
         tell_lead("spec", change=names[0], stage="done", text=f"{names[0]} was archived: its requirements are now in the specs")
         return
-    die(f"unknown: team spec {act} (init, list, show, new, task, stage, assign, claim, validate, archive)")
+    if act == "retire":
+        if not names:
+            die("usage: team spec retire CHANGE --note TEXT")
+        return spec_retire(names[0], args.note)
+    die(f"unknown: team spec {act} (init, list, show, new, update, task, stage, assign, claim, validate, archive, retire)")
 
 
 # ------------------------------------------------------------- work graphs
@@ -4040,6 +4232,14 @@ def mcp_tools():
         on_breach=S("A forbidden command is reported (flag, the default) or ends the turn (stop).", enum=["flag", "stop"]))
     limits_of = lambda a: dict(allow_path=a.get("allow_paths"), deny_path=a.get("deny_paths"), deny_command=a.get("deny_commands"),
                                token_budget=a.get("token_budget"), max_turns=a.get("max_turns"), on_breach=a.get("on_breach"))
+    change_props = dict(id=S("Kebab-case change id, such as add-login."), title=S("Title."), why=S("Why it is needed."),
+                        what_changes=A("What will change, one item each."), capabilities=A("Capabilities it adds or changes."),
+                        tasks=A("Implementation tasks, in order."), requirements=A("Requirements with scenarios.", req_item))
+
+    def change_call(action, a):
+        return cmd_spec, _ns(action=action, names=[a["id"]], title=a.get("title"), why=a.get("why"),
+                             what=a.get("what_changes"), capability=a.get("capabilities"), task=a.get("tasks"),
+                             requirements=a.get("requirements"))
 
     def T(name, who, desc, props, required, call):
         return dict(name=name, who=who, description=desc, properties=props, required=required, call=call)
@@ -4066,13 +4266,11 @@ def mcp_tools():
           dict(id=S("Change id or spec id."), type=S("Only if a change and a spec share the id.", enum=["change", "spec"])), ["id"],
           lambda a: (cmd_spec, _ns(action="show", names=[a["id"]], type=a.get("type")))),
         T("spec_create", "both", "Propose a change: creates openspec/changes/<id>/ with proposal.md, and tasks.md and "
-          "requirement deltas when given. Returns what is still to write.",
-          dict(id=S("Kebab-case change id, such as add-login."), title=S("Title."), why=S("Why it is needed."),
-               what_changes=A("What will change, one item each."), capabilities=A("Capabilities it adds or changes."),
-               tasks=A("Implementation tasks, in order."), requirements=A("Requirements with scenarios.", req_item)), ["id"],
-          lambda a: (cmd_spec, _ns(action="new", names=[a["id"]], title=a.get("title"), why=a.get("why"),
-                                   what=a.get("what_changes"), capability=a.get("capabilities"), task=a.get("tasks"),
-                                   requirements=a.get("requirements")))),
+          "requirement deltas when given. Returns what is still to write.", change_props, ["id"],
+          lambda a: change_call("new", a)),
+        T("spec_update", "both", "Amend an open change. Replaces supplied proposal fields, the supplied task list, "
+          "and the full delta for each capability represented in requirements. Keeps its stage, assignee and task ticks by text.",
+          change_props, ["id"], lambda a: change_call("update", a)),
         T("spec_task", "both", "Tick (or untick) tasks of a change in its tasks.md. The board follows: the first tick moves "
           "the change to in progress, the last one to in review.",
           dict(change=S("Change id."), tasks=A('Task ids as shown by spec_show, such as "1.2".'), done=B("false to untick.")),
@@ -4093,6 +4291,9 @@ def mcp_tools():
         T("spec_archive", "lead", "Close a finished change: merge its requirement deltas into the specs and move it to the archive.",
           dict(change=S("Change id."), force=B("Archive it even with unticked tasks or missing requirements.")), ["change"],
           lambda a: (cmd_spec, _ns(action="archive", names=[a["change"]], force=bool(a.get("force"))))),
+        T("spec_retire", "lead", "Move a change off the board to openspec/retired/ without merging its requirements.",
+          dict(change=S("Change id."), note=S("Why it is being retired.")), ["change", "note"],
+          lambda a: (cmd_spec, _ns(action="retire", names=[a["change"]], note=a["note"]))),
         T("spec_init", "lead", "Create the project's openspec/ folder.", {}, [], lambda a: (cmd_spec, _ns(action="init"))),
         T("artifact_list", "both", "The project's artifacts: designs, prototypes and documents handed to agents.", {}, [],
           lambda a: (cmd_artifact, _ns(action="list"))),
@@ -4290,9 +4491,13 @@ def cmd_mcp(args):
                 "properties": dict(t["properties"], **({"project": project_prop} if role == "lead" else {}))})
                 for t in tools.values()]}
         elif method == "tools/call":
-            t, a = tools.get(params.get("name")), params.get("arguments") or {}
+            name = params.get("name")
+            t, a = tools.get(name), params.get("arguments") or {}
             if not t:
-                result = {"content": [{"type": "text", "text": f"no tool named {params.get('name')!r}"}], "isError": True}
+                message = f"no tool named {name!r}"
+                if role == "agent" and name in SPEC_CLOSE_TOOLS:
+                    message = spec_lead_only(SPEC_CLOSE_TOOLS[name])
+                result = {"content": [{"type": "text", "text": message}], "isError": True}
             else:
                 missing = [k for k in t["required"] if a.get(k) in (None, "", [])]
                 try:
@@ -5001,16 +5206,18 @@ def main():
     s.add_argument("name")
     s.add_argument("--add")
     s.set_defaults(fn=cmd_memory)
-    s = sub.add_parser("spec", help="OpenSpec changes and specs: init, list, show, new, task, stage, assign, claim, validate, archive")
+    s = sub.add_parser("spec", help="OpenSpec changes and specs: init, list, show, new, update, task, stage, assign, claim, validate, archive, retire")
     s.add_argument("action")
     s.add_argument("names", nargs="*")
     s.add_argument("--json", action="store_true")
     s.add_argument("--type", choices=("change", "spec"))
     s.add_argument("--title")
     s.add_argument("--why")
-    s.add_argument("--what", action="append", help="new: one thing that changes (repeatable)")
-    s.add_argument("--capability", action="append", help="new: a capability it adds or changes (repeatable)")
-    s.add_argument("--task", action="append", help="new: an implementation task (repeatable)")
+    s.add_argument("--what", action="append", help="new/update: one thing that changes (repeatable)")
+    s.add_argument("--capability", action="append", help="new/update: a capability it adds or changes (repeatable)")
+    s.add_argument("--task", action="append", help="new/update: an implementation task (repeatable)")
+    s.add_argument("--requirements", dest="requirements_file", metavar="FILE",
+                   help="new/update: a JSON array of requirements, with the same fields as spec_create")
     s.add_argument("--assign", metavar="AGENT", help="new: who owns it")
     s.add_argument("--undo", action="store_true", help="task: untick")
     s.add_argument("--force", action="store_true", help="archive: even with unticked tasks or missing requirements")
