@@ -1,100 +1,28 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/knowns/badge";
 import { Button } from "@/components/ui/knowns/button";
+import { Card } from "@/components/ui/knowns/card";
 import { Combobox } from "@/components/ui/knowns/combobox";
 import { Empty } from "@/components/ui/knowns/empty";
+import { Input } from "@/components/ui/knowns/input";
 import { Progress } from "@/components/ui/knowns/progress";
 import { SegmentedControl } from "@/components/ui/knowns/segmented-control";
 import { cn } from "@/lib/knowns/utils";
-import { clock, dateTime, span, type Graph, type GraphNode, type GraphsState, type NodeState } from "./api";
+import { clock, dateTime, span, type Graph, type GraphNode, type GraphTask, type GraphsState, type NodeState } from "./api";
 import { AgentLogo, Prose } from "./Chat";
 import { AgentPicker, NoteField, Said, useAct } from "./Controls";
 import { Cmd, NODE, NODE_ORDER, NodeGlyph, PageBar, Section, Svg, type TeamScope } from "./kit";
 
-/* ── Layout: tasks in columns, each to the right of everything it depends on ── */
+import { areaOf, changeTiles, groupTasks, indexTasks, layout, NO_SPEC, related, SUMMARY_THRESHOLD, taskCounts, type GraphGroup, type Laid, type LayoutNode, type Placed, type TaskTile } from "./graph-layout";
 
-const W = 240;
-const H = 88;
-const GAP_X = 72;
-const GAP_Y = 18;
-const PAD = 28;
-
-interface Placed {
-  node: GraphNode;
-  x: number;
-  y: number;
-}
-
-interface Laid {
-  placed: Map<string, Placed>;
-  edges: { from: string; to: string }[];
-  width: number;
-  height: number;
-}
-
-function layout(nodes: GraphNode[]): Laid {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const deps = new Map(nodes.map((n) => [n.id, n.deps.filter((d) => byId.has(d))]));
-  const users = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
-  for (const n of nodes) for (const d of deps.get(n.id)!) users.get(d)!.push(n.id);
-
-  // Column = the longest chain of dependencies behind a task (worked out without recursion).
-  const col = new Map<string, number>();
-  const left = new Map(nodes.map((n) => [n.id, deps.get(n.id)!.length]));
-  const free = nodes.filter((n) => !left.get(n.id)).map((n) => n.id);
-  for (const id of free) col.set(id, 0);
-  while (free.length) {
-    const id = free.shift()!;
-    for (const u of users.get(id)!) {
-      col.set(u, Math.max(col.get(u) ?? 0, (col.get(id) ?? 0) + 1));
-      left.set(u, left.get(u)! - 1);
-      if (!left.get(u)) free.push(u);
-    }
-  }
-  for (const n of nodes) if (!col.has(n.id)) col.set(n.id, 0); // only if the data has a cycle
-
-  const cols: string[][] = [];
-  for (const n of [...nodes].sort((a, b) => (a.created ?? 0) - (b.created ?? 0) || a.id.localeCompare(b.id))) (cols[col.get(n.id)!] ??= []).push(n.id);
-  for (let i = 0; i < cols.length; i++) cols[i] ??= [];
-
-  // Fewer crossings: order each column by where its neighbours sit, sweeping right then left.
-  const row = new Map<string, number>();
-  const index = () => cols.forEach((c) => c.forEach((id, i) => row.set(id, i)));
-  index();
-  const mean = (ids: string[], fallback: number) => (ids.length ? ids.reduce((s, id) => s + row.get(id)!, 0) / ids.length : fallback);
-  for (let pass = 0; pass < 4; pass++) {
-    for (let i = 1; i < cols.length; i++) {
-      cols[i] = [...cols[i]].sort((a, b) => mean(deps.get(a)!, row.get(a)!) - mean(deps.get(b)!, row.get(b)!));
-      index();
-    }
-    for (let i = cols.length - 2; i >= 0; i--) {
-      cols[i] = [...cols[i]].sort((a, b) => mean(users.get(a)!, row.get(a)!) - mean(users.get(b)!, row.get(b)!));
-      index();
-    }
-  }
-
-  const tallest = Math.max(1, ...cols.map((c) => c.length));
-  const placed = new Map<string, Placed>();
-  cols.forEach((c, i) => {
-    const top = PAD + ((tallest - c.length) * (H + GAP_Y)) / 2;
-    c.forEach((id, j) => placed.set(id, { node: byId.get(id)!, x: PAD + i * (W + GAP_X), y: top + j * (H + GAP_Y) }));
-  });
-  const edges = nodes.flatMap((n) => deps.get(n.id)!.map((d) => ({ from: d, to: n.id })));
-  return { placed, edges, width: PAD * 2 + cols.length * W + Math.max(0, cols.length - 1) * GAP_X, height: PAD * 2 + tallest * H + (tallest - 1) * GAP_Y };
-}
-
-/** Everything a task waits for, and everything that waits for it. */
-function related(nodes: GraphNode[], id: string | null): Set<string> | null {
-  if (!id) return null;
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  if (!byId.has(id)) return null;
-  const out = new Set([id]);
-  const up = (x: string) => byId.get(x)?.deps.forEach((d) => !out.has(d) && (out.add(d), up(d)));
-  const down = (x: string) => nodes.forEach((n) => n.deps.includes(x) && !out.has(n.id) && (out.add(n.id), down(n.id)));
-  up(id);
-  down(id);
-  return out;
-}
+const TASK_W = 240;
+const TASK_H = 88;
+const GROUP_W = 252;
+const GROUP_H = 124;
+const CHANGE_W = 212;
+const CHANGE_H = 54;
+const MIN_ZOOM = 0.7;
+const MAX_ZOOM = 1.6;
 
 /* ── Pieces ───────────────────────────────────────────────────────────── */
 
@@ -109,8 +37,8 @@ function Who({ name, scope, className }: { name: string; scope: TeamScope; class
   );
 }
 
-function NodeCard({ p, now, scope, selected, dim, onPick }: { p: Placed; now: number; scope: TeamScope; selected: boolean; dim: boolean; onPick: () => void }) {
-  const n = p.node;
+function NodeCard({ p, now, scope, selected, dim, onPick }: { p: Placed<TaskTile>; now: number; scope: TeamScope; selected: boolean; dim: boolean; onPick: () => void }) {
+  const n = p.node.task;
   const s = NODE[n.state];
   const time = n.state === "running" && n.started ? span(now - n.started) : n.started && n.ended ? span(n.ended - n.started) : "";
   return (
@@ -120,11 +48,11 @@ function NodeCard({ p, now, scope, selected, dim, onPick }: { p: Placed; now: nu
       onClick={onPick}
       aria-pressed={selected}
       title={`${n.title}\n${s.label}: ${s.hint}`}
-      style={{ left: p.x, top: p.y, width: W, height: H }}
+      style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
       className={cn(
         "absolute flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-card pl-4 pr-3 text-left shadow-xs transition-[opacity,border-color,box-shadow] duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground",
         selected ? "border-foreground/60 shadow-md" : "border-border hover:border-foreground/30",
-        n.state === "running" && !selected && (n.stalled ? "border-amber-500/60" : "border-sky-500/50"),
+        n.state === "running" && !selected && (n.stalled ? "border-destructive/60" : "border-ring/50"),
         dim && "opacity-35",
         (n.state === "skipped" || n.state === "waiting") && "bg-card/70",
       )}
@@ -142,32 +70,37 @@ function NodeCard({ p, now, scope, selected, dim, onPick }: { p: Placed; now: nu
           </span>
         )}
         {n.exclusive && <span className="flex-none">Exclusive</span>}
-        <span className={cn("min-w-0 truncate tabular-nums", n.stalled ? "text-amber-600 dark:text-amber-400" : s.ink)}>{n.stalled ? "Agent gone" : time || n.ready_note || s.label}</span>
+        <span className={cn("min-w-0 truncate tabular-nums", n.stalled ? NODE.blocked.ink : s.ink)}>{n.stalled ? "Agent gone" : time || n.ready_note || s.label}</span>
       </span>
     </button>
   );
 }
 
-function Edges({ laid, rel }: { laid: Laid; rel: Set<string> | null }) {
+function Edges<T extends LayoutNode>({ laid, rel, stateOf }: { laid: Laid<T>; rel?: Set<string> | null; stateOf?: (n: T) => NodeState }) {
   return (
     <svg width={laid.width} height={laid.height} className="pointer-events-none absolute left-0 top-0" aria-hidden>
-      {laid.edges.map((e) => {
-        const a = laid.placed.get(e.from)!;
-        const b = laid.placed.get(e.to)!;
-        const x1 = a.x + W;
-        const y1 = a.y + H / 2;
-        const x2 = b.x;
-        const y2 = b.y + H / 2;
-        const bend = Math.max(28, (x2 - x1) / 2);
-        const d = `M${x1} ${y1} C${x1 + bend} ${y1} ${x2 - bend} ${y2} ${x2 - 5} ${y2}`;
-        const on = !rel || (rel.has(e.from) && rel.has(e.to));
-        const src = a.node.state;
-        const flowing = b.node.state === "running" && (src === "done" || src === "skipped");
-        const tone = src === "failed" || src === "blocked" ? "stroke-red-500/70" : src === "done" || src === "skipped" ? (flowing ? "stroke-sky-500" : "stroke-emerald-500/70") : "stroke-muted-foreground/35";
+      {laid.edges.map(({ from, to }) => {
+        const a = laid.placed.get(from)!;
+        const b = laid.placed.get(to)!;
+        const backwards = a.x > b.x;
+        const x1 = backwards ? a.x : a.x + a.w;
+        const y1 = a.y + a.h / 2;
+        const y2 = b.y + b.h / 2;
+        const sameColumn = a.x === b.x;
+        const x2 = backwards || sameColumn ? b.x + b.w : b.x;
+        const direction = backwards || sameColumn ? -1 : 1;
+        const bend = sameColumn ? (y1 < y2 ? 24 : 42) : Math.max(28, Math.abs(x2 - x1) / 2);
+        const end = x2 - direction * 5;
+        const d = `M${x1} ${y1} C${x1 + (backwards ? -bend : bend)} ${y1} ${x2 - direction * bend} ${y2} ${end} ${y2}`;
+        const on = !rel || (rel.has(from) && rel.has(to));
+        const src = stateOf?.(a.node);
+        const complete = src === "done" || src === "skipped";
+        const flowing = complete && stateOf?.(b.node) === "running";
+        const tone = src === "failed" || src === "blocked" ? NODE[src].ink : flowing ? NODE.running.ink : complete ? NODE.done.ink : "text-muted-foreground/50";
         return (
-          <g key={`${e.from}>${e.to}`} className={cn("transition-opacity duration-200", on ? "opacity-100" : "opacity-15")}>
-            <path d={d} fill="none" strokeWidth={rel && on ? 2 : 1.5} className={cn(tone, flowing && "dag-flow")} strokeDasharray={flowing ? "5 5" : src === "done" || src === "skipped" ? undefined : "3 4"} />
-            <path d={`M${x2 - 6} ${y2 - 4} L${x2} ${y2} L${x2 - 6} ${y2 + 4}`} fill="none" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className={tone} />
+          <g key={JSON.stringify([from, to])} stroke="currentColor" className={cn(tone, "transition-opacity duration-200", on ? "opacity-100" : "opacity-15")}>
+            <path d={d} fill="none" strokeWidth={rel && on ? 2 : 1.5} className={flowing ? "dag-flow" : undefined} strokeDasharray={flowing ? "5 5" : src && !complete ? "3 4" : undefined} />
+            <path d={`M${end} ${y2 - 4} L${x2} ${y2} L${end} ${y2 + 4}`} fill="none" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
           </g>
         );
       })}
@@ -202,7 +135,7 @@ function NodeControls({ g, n, project, scope }: { g: Graph; n: GraphNode; projec
   );
 }
 
-function Detail({ g, n, project, now, scope, pick, openSpec, close }: { g: Graph; n: GraphNode; project: string; now: number; scope: TeamScope; pick: (id: string) => void; openSpec: (id: string) => void; close: () => void }) {
+function Detail({ g, n, project, now, scope, pick, openSpec, close }: { g: Graph; n: GraphTask; project: string; now: number; scope: TeamScope; pick: (id: string) => void; openSpec: (id: string) => void; close: () => void }) {
   const s = NODE[n.state];
   const after = g.nodes.filter((x) => n.deps.includes(x.id));
   const before = g.nodes.filter((x) => x.deps.includes(n.id));
@@ -356,66 +289,229 @@ function Detail({ g, n, project, now, scope, pick, openSpec, close }: { g: Graph
   );
 }
 
-/* ── The page ─────────────────────────────────────────────────────────── */
+function GroupCard({ p, compact, onPick }: { p: Placed<GraphGroup>; compact: boolean; onPick: () => void }) {
+  const { id, counts } = p.node;
+  const label = id || NO_SPEC;
+  const states = ["done", "running", "ready", "waiting", "blocked", "failed", "review", "skipped"] as const;
+  const summary = compact ? [label, ...states.map((s) => (counts.states[s] ?? 0) + " " + NODE[s].label.toLowerCase()),
+    counts.lead + " waiting for lead"].join("\n") : label;
+  const progress = <Progress aria-label={label + " progress"} className="w-full" value={counts.complete} max={counts.total} size="sm" format={() => counts.complete + "/" + counts.total} />;
+  return (
+    <Card
+      style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
+      className={cn("absolute flex flex-col rounded-xl hover:border-foreground/30", compact ? "justify-center gap-1 px-2.5" : "gap-2 px-3 py-2.5")}>
+      <button type="button" data-group={id} title={summary} onClick={onPick}
+        className="flex w-full cursor-pointer items-center gap-2 text-left text-[13px] font-semibold outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-ring">
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        <Svg><path d="m6 4 4 4-4 4" /></Svg>
+      </button>
+      {compact ? (
+        <div className="flex items-center gap-2 text-[11px] leading-none tabular-nums">
+          <div className="min-w-0 flex-1">{progress}</div>
+          {(["ready", "running", "blocked"] as const).map((s) => (
+            <span key={s} className={cn("inline-flex items-center gap-0.5", counts.states[s] ? NODE[s].ink : "text-muted-foreground")}>
+              <NodeGlyph state={s} className={cn("size-3", !counts.states[s] && "text-muted-foreground opacity-60", s === "running" && "animate-none")} />
+              <span className="sr-only">{NODE[s].label} </span>{counts.states[s] ?? 0}
+            </span>
+          ))}
+          {counts.lead > 0 && <span className={NODE.review.ink}>{counts.lead} lead</span>}
+        </div>
+      ) : (
+        <>
+          {progress}
+          <span className="grid w-full grid-cols-4 gap-x-1 gap-y-0.5 text-[10.5px] tabular-nums">
+            {states.map((s) => (
+              <span key={s} className={counts.states[s] ? NODE[s].ink : "text-muted-foreground"}>{counts.states[s] ?? 0} {NODE[s].label.toLowerCase()}</span>
+            ))}
+          </span>
+          {counts.lead > 0 && <Badge size="sm" tone="warning" className="self-start">{counts.lead} waiting for lead</Badge>}
+        </>
+      )}
+    </Card>
+  );
+}
 
-/** A project's work graphs: tasks, what each waits for, who has it and where it stands, live. */
-export function GraphView({ project, graphs, item, scope, open, openSpec, now }: { project: string; graphs: GraphsState | null; item: string[]; scope: TeamScope; open: (...item: string[]) => void; openSpec: (id: string) => void; now: number }) {
+function DependencyStub({ p, onPick }: { p: Placed<TaskTile>; onPick: () => void }) {
+  const n = p.node.task;
+  const title = n.title + " · " + (n.spec || NO_SPEC);
+  return (
+    <button type="button" data-stub={n.id} title={title} onClick={onPick}
+      style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
+      className="absolute flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border bg-card px-2.5 text-left hover:border-foreground/40 focus-visible:outline-2 focus-visible:outline-ring">
+      <NodeGlyph state={n.state} />
+      <span className="min-w-0">
+        <span className="block truncate text-[11.5px] font-medium">{n.title}</span>
+        <span className="block truncate text-[10.5px] text-muted-foreground">{n.spec || NO_SPEC}</span>
+      </span>
+    </button>
+  );
+}
+
+function TaskDetail({ g, picked, project, now, scope, pick, openSpec, close }: {
+  g: Graph; picked: GraphNode; project: string; now: number; scope: TeamScope;
+  pick: (id: string) => void; openSpec: (id: string) => void; close: () => void;
+}) {
+  const [task, setTask] = useState<GraphTask | null>(null);
+  const [error, setError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const request = new AbortController();
+    const query = new URLSearchParams({ project, graph: g.id, node: picked.id });
+    setError(false);
+    fetch("/api/graph-task?" + query, { signal: request.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error(String(response.status));
+        return response.json() as Promise<GraphTask>;
+      })
+      .then((data) => { if (!request.signal.aborted) setTask(data); })
+      .catch(() => { if (!request.signal.aborted) setError(true); });
+    return () => request.abort();
+  }, [project, g.id, g.updated, picked.id, retry]);
+
+  if (task && !error) {
+    return <Detail g={g} n={{ ...task, ...picked, ready_note: picked.ready_note }} project={project} now={now} scope={scope} pick={pick} openSpec={openSpec} close={close} />;
+  }
+  return (
+    <aside aria-label={"Task " + picked.id} className="flex w-[380px] max-w-[46vw] flex-none flex-wrap content-start items-center gap-2 border-l border-border px-5 py-4 text-[13px]">
+      <span role="status">{error ? "Could not read the task." : "Reading the task…"}</span>
+      {error && <Button size="sm" variant="secondary" onClick={() => setRetry((r) => r + 1)}>Retry</Button>}
+      <Button size="sm" variant="ghost" onClick={close}>Close</Button>
+    </aside>
+  );
+}
+
+const ROW_HEIGHT = 40;
+const OVERSCAN = 6;
+
+function TaskTable({ rows, picked, now, scope, pick }: {
+  rows: GraphNode[]; picked?: string; now: number; scope: TeamScope; pick: (n: GraphNode) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState({ top: 0, height: 0 });
+  useLayoutEffect(() => {
+    const el = box.current!;
+    const update = () => setViewport({ top: el.scrollTop, height: el.clientHeight });
+    const resize = new ResizeObserver(update);
+    resize.observe(el);
+    el.addEventListener("scroll", update, { passive: true });
+    update();
+    return () => {
+      resize.disconnect();
+      el.removeEventListener("scroll", update);
+    };
+  }, []);
+  const start = Math.min(rows.length, Math.max(0, Math.floor(viewport.top / ROW_HEIGHT) - OVERSCAN));
+  const end = Math.min(rows.length, Math.ceil((viewport.top + viewport.height) / ROW_HEIGHT) + OVERSCAN);
+  const space = (count: number) => count > 0 && <tr aria-hidden="true"><td colSpan={6} style={{ height: count * ROW_HEIGHT }} /></tr>;
+  return (
+    <div ref={box} className="kn-scroll min-h-0 flex-1 overflow-auto" tabIndex={0} aria-label="Scroll graph task table">
+      <table aria-label="Graph tasks" aria-rowcount={rows.length + 1} className="w-full min-w-[690px] table-fixed border-separate border-spacing-0 text-left text-[13px]">
+        <thead className="sticky top-0 z-10 bg-background">
+          <tr aria-rowindex={1} className="text-[11.5px] text-muted-foreground">
+            {["State", "Task", "Agent", "Waits for", "Spec", "Time"].map((h, i) => (
+              <th key={h} scope="col" style={{ width: [96, undefined, 130, "15%", "19%", 85][i] }} className="border-b border-border px-3 py-2 font-medium">{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {space(start)}
+          {rows.slice(start, end).map((n, i) => (
+            <tr key={n.id} aria-rowindex={start + i + 2} onClick={() => pick(n)}
+              className={cn("h-10 cursor-pointer hover:bg-muted/40 [&>td]:border-b [&>td]:border-border [&>td]:px-3", picked === n.id && "bg-muted/60")}>
+              <td className="whitespace-nowrap">
+                <span className={cn("inline-flex items-center gap-1.5 text-[12px]", NODE[n.state].ink)}>
+                  <NodeGlyph state={n.state} />{NODE[n.state].label}
+                </span>
+              </td>
+              <td>
+                <button type="button" data-task-row={n.id} aria-pressed={picked === n.id} onClick={(e) => { e.stopPropagation(); pick(n); }}
+                  className="block w-full cursor-pointer text-left leading-tight focus-visible:outline-2 focus-visible:outline-ring">
+                  <span className="block truncate font-medium">{n.title}</span>
+                  <span className="block truncate font-mono text-[11px] text-muted-foreground">{n.id}</span>
+                </button>
+              </td>
+              <td className="truncate"><Who name={n.agent} scope={scope} className="max-w-full" /></td>
+              <td className="truncate font-mono text-[11.5px] text-muted-foreground" title={n.deps.join(", ")}>{n.deps.join(", ") || "—"}</td>
+              <td className="truncate font-mono text-[11.5px] text-muted-foreground" title={n.spec}>{n.spec || "—"}</td>
+              <td className="truncate tabular-nums text-muted-foreground">{n.state === "running" && n.started ? span(now - n.started) : n.started && n.ended ? span(n.ended - n.started) : "—"}</td>
+            </tr>
+          ))}
+          {space(rows.length - end)}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function NowList({ nodes, graphNodes, picked, scope, pick }: { nodes: GraphNode[]; graphNodes: GraphNode[]; picked?: string; scope: TeamScope; pick: (n: GraphNode) => void }) {
+  const [limits, setLimits] = useState<Record<string, number>>({});
+  const groups = useMemo(() => {
+    const created = new Map<string, number>();
+    for (const n of graphNodes) {
+      if (n.spec && n.created) created.set(n.spec, Math.min(created.get(n.spec) ?? Infinity, n.created));
+    }
+    const sorted = [...nodes].sort((a, b) => (created.get(b.spec) ?? b.created ?? 0) - (created.get(a.spec) ?? a.created ?? 0) ||
+      a.spec.localeCompare(b.spec) || (b.created ?? 0) - (a.created ?? 0) || a.id.localeCompare(b.id));
+    return [
+      { key: "running", label: "Running", tasks: sorted.filter((n) => n.state === "running") },
+      { key: "lead", label: "Ready for the lead", tasks: sorted.filter((n) => n.state === "ready" && n.agent === "lead") },
+      { key: "ready", label: "Ready", tasks: sorted.filter((n) => n.state === "ready" && n.agent !== "lead") },
+      { key: "blocked", label: "Blocked", tasks: sorted.filter((n) => n.state === "blocked") },
+    ];
+  }, [nodes, graphNodes]);
+  if (!groups.some(({ tasks }) => tasks.length)) return <GraphEmpty title="Nothing running, ready or blocked" />;
+  return (
+    <div className="kn-scroll min-h-0 flex-1 overflow-auto px-5 py-4">
+      <div className="mx-auto flex max-w-4xl flex-col gap-5">
+        {groups.filter(({ tasks }) => tasks.length).map(({ key, label, tasks }) => {
+          const limit = limits[key] ?? 10;
+          return (
+            <Section key={key} title={label} aside={tasks.length}>
+              <ul className="m-0 list-none divide-y divide-border overflow-hidden rounded-xl border border-border p-0">
+                {tasks.slice(0, limit).map((n) => (
+                  <li key={n.id}>
+                    <button type="button" data-now-task={n.id} onClick={() => pick(n)} aria-pressed={n.id === picked}
+                      className={cn("flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[12.5px] hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring", n.id === picked && "bg-muted")}>
+                      <NodeGlyph state={n.state} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{n.title}</span>
+                        <span className="block truncate text-[11px] text-muted-foreground">{n.spec || NO_SPEC} · {n.id}</span>
+                      </span>
+                      <Who name={n.agent} scope={scope} className="max-w-1/4 text-muted-foreground" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {limit < tasks.length && <Button className="self-start" size="sm" variant="secondary" onClick={() => setLimits({ ...limits, [key]: limit + 10 })}>Show {Math.min(10, tasks.length - limit)} more {label.toLowerCase()} tasks</Button>}
+            </Section>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function GraphEmpty({ title }: { title: string }) {
+  return <div className="grid min-h-0 flex-1 place-items-center overflow-auto p-6"><Empty title={title} /></div>;
+}
+const FILTER_FIELDS = ["state", "agent", "spec", "q"] as const;
+const ANY = "*";
+const UNASSIGNED = "~";
+const NO_SPEC_VALUE = "~";
+const tileState = (n: TaskTile) => n.task.state;
+const taskTiles = (nodes: GraphNode[]) => nodes.map((task): TaskTile => ({ ...task, task }));
+
+export function GraphView({ project, graphs, item, scope, open, openSpec, now }: {
+  project: string; graphs: GraphsState | null; item: string[]; scope: TeamScope;
+  open: (item: string[], hash: string, replace?: boolean) => void; openSpec: (id: string) => void; now: number;
+}) {
   const all = graphs?.graphs ?? [];
   const g = all.find((x) => x.id === item[0]) ?? all[0];
-  const picked = g?.nodes.find((n) => n.id === item[1]) ?? null;
-  const [mode, setMode] = useState("graph");
-  const [zoom, setZoom] = useState(1);
-  const [hover, setHover] = useState<string | null>(null);
-  const box = useRef<HTMLDivElement>(null);
-  const pilot = useAct(project);
-  const laid = useMemo(() => layout(g?.nodes ?? []), [g]);
-  const rel = useMemo(() => related(g?.nodes ?? [], picked?.id ?? hover), [g, picked?.id, hover]);
-  const fitted = useRef<string | null>(null);
-
-  const fit = () => {
-    const el = box.current;
-    if (!el || !laid.width) return;
-    setZoom(Math.max(0.35, Math.min(1, (el.clientWidth - 8) / laid.width, (el.clientHeight - 8) / laid.height)));
-  };
-  // Fit a graph the first time it is shown; after that the zoom is the reader's.
-  useLayoutEffect(() => {
-    if (g && mode === "graph" && fitted.current !== g.id && box.current?.clientWidth) {
-      fitted.current = g.id;
-      fit();
-    }
-  });
-  useEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    const wheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return;
-      e.preventDefault();
-      setZoom((z) => Math.max(0.35, Math.min(1.6, z * (e.deltaY < 0 ? 1.1 : 0.9))));
-    };
-    el.addEventListener("wheel", wheel, { passive: false });
-    return () => el.removeEventListener("wheel", wheel);
-  }, [g?.id, mode]);
-
-  // Drag the canvas to move around it.
-  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
-  const down = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("button") || e.button !== 0) return;
-    const el = e.currentTarget;
-    drag.current = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
-    el.setPointerCapture(e.pointerId);
-  };
-  const move = (e: React.PointerEvent<HTMLDivElement>) => {
-    const d = drag.current;
-    if (!d) return;
-    e.currentTarget.scrollLeft = d.left - (e.clientX - d.x);
-    e.currentTarget.scrollTop = d.top - (e.clientY - d.y);
-  };
-
   if (!graphs) return <div className="p-6 text-[13px] text-muted-foreground">Reading the work graphs…</div>;
-  if (!g)
+  if (!g) {
     return (
       <div className="grid h-full place-items-center p-6">
-        <Empty title="No work graph yet" description="A work graph is a set of tasks with dependencies. With autopilot on, each task is briefed to its agent as soon as what it waits for is done, and a finished turn moves it on.">
+        <Empty title="No work graph yet" description="Add tasks and their dependencies, then turn on autopilot when the graph is ready.">
           <div className="mt-3 w-full max-w-lg text-left">
             <Cmd>
               team -p {project} dag new --title "Ship login"{"\n"}team -p {project} dag add api --title "Build the API" --agent server-1{"\n"}team -p {project} dag add ui --title "Build the form" --dep api --agent web-1{"\n"}team -p {project} dag start
@@ -424,25 +520,128 @@ export function GraphView({ project, graphs, item, scope, open, openSpec, now }:
         </Empty>
       </div>
     );
+  }
+  return <GraphPage key={project + "/" + g.id} {...{ project, g, all, item, scope, open, openSpec, now }} />;
+}
 
-  const counts = NODE_ORDER.filter((s) => g.counts[s]);
-  const rows = [...g.nodes].sort((a, b) => NODE_ORDER.indexOf(a.state) - NODE_ORDER.indexOf(b.state) || (a.created ?? 0) - (b.created ?? 0));
-  const pick = (id: string) => open(g.id, id);
+function GraphPage({ project, g, all, item, scope, open, openSpec, now }: {
+  project: string; g: Graph; all: Graph[]; item: string[]; scope: TeamScope;
+  open: (item: string[], hash: string, replace?: boolean) => void; openSpec: (id: string) => void; now: number;
+}) {
+  const pilot = useAct(project);
+  const params = new URLSearchParams(location.hash.slice(1));
+  const { state, agent, spec, q } = Object.fromEntries(FILTER_FIELDS.map((key) => [key, params.get(key) ?? ""]));
+  const { byId, users } = useMemo(() => indexTasks(g.nodes), [g.nodes]);
+  const picked = byId.get(item[1]);
+  const large = g.total > SUMMARY_THRESHOLD;
+  const mode = params.get("view") === "now" ? "now" : params.get("view") === "table" ? "table" : "graph";
+  const focus = byId.get(params.get("focus") ?? "");
+  const parsedSteps = Number(params.get("steps")) || 2;
+  const steps = Math.floor(Math.min(Math.max(2, g.total - 1), Math.max(2, parsedSteps)));
+  const change = params.get("change") ?? (large && mode === "graph" && !params.has("area") ? picked?.spec ?? null : null);
+  const area = change !== null ? areaOf(change) : params.get("area");
+  const groups = large && change === null && mode === "graph" && !focus;
 
+  const navigate = (updates: Record<string, string | null>, node: string | null | undefined = picked?.id, replace = false) => {
+    const next = new URLSearchParams(params);
+    for (const [key, value] of Object.entries(updates)) {
+      if (value === null) next.delete(key);
+      else next.set(key, value);
+    }
+    open(node ? [g.id, node] : [g.id], next.size ? "#" + next : "", replace);
+  };
+  const clearPath = { area: null, change: null, focus: null, steps: null };
+  const close = () => navigate({ change }, null);
+  const pick = (n: GraphNode, jump = false) => {
+    if (jump && large) navigate({ ...clearPath, change: n.spec, view: null }, n.id);
+    else navigate({}, n.id);
+  };
+
+  const filtered = useMemo(() => {
+    const search = q.trim().toLowerCase();
+    return g.nodes.filter((n) => (!state || n.state === state)
+      && (!agent || (n.agent || UNASSIGNED) === agent)
+      && (!spec || (n.spec || NO_SPEC_VALUE) === spec)
+      && (!search || n.id.toLowerCase().includes(search) || n.title.toLowerCase().includes(search)));
+  }, [g.nodes, state, agent, spec, q]);
+  const scoped = useMemo(() => filtered.filter((n) => change !== null ? n.spec === change : area === null || areaOf(n.spec) === area), [filtered, change, area]);
+  const graphIndex = useMemo(() => ({ byId, users }), [byId, users]);
+  const chain = useMemo(() => focus ? related(graphIndex, focus.id, steps) : null, [graphIndex, focus, steps]);
+  const canWiden = useMemo(() => focus && chain && related(graphIndex, focus.id, steps + 1).size > chain.size, [graphIndex, focus, steps, chain]);
+  const visible = useMemo(() => chain ? filtered.filter((n) => chain.has(n.id)) : scoped, [chain, filtered, scoped]);
+  const counts = useMemo(() => taskCounts(visible), [visible]);
+  const agentOptions = useMemo(() => [...new Set(g.nodes.map((n) => n.agent || UNASSIGNED))].sort().map((value) => ({ value, label: value === UNASSIGNED ? "Unassigned" : value })), [g.nodes]);
+  const specOptions = useMemo(() => [...new Set(g.nodes.map((n) => n.spec || NO_SPEC_VALUE))].sort().map((value) => ({ value, label: value === NO_SPEC_VALUE ? NO_SPEC : value })), [g.nodes]);
+
+  const groupedLayout = useMemo(() => {
+    if (!groups) return null;
+    return area === null
+      ? layout(groupTasks(visible, true), GROUP_W, GROUP_H, { rowsPerColumn: 4 })
+      : layout(groupTasks(visible, false), CHANGE_W, CHANGE_H, { rowsPerColumn: 9, gapX: 38, gapY: 6 });
+  }, [groups, visible, area]);
+  const taskLayout = useMemo(() => {
+    if (groups || (mode !== "graph" && !focus)) return null;
+    // Cross-change links add context even when the target task falls outside a filter.
+    const tiles = !focus && change !== null ? changeTiles(visible, byId, users) : taskTiles(visible);
+    return layout(tiles, TASK_W, TASK_H);
+  }, [groups, mode, focus, change, visible, byId, users]);
+  const rows = useMemo(() => mode === "table" ? [...visible].sort((a, b) => NODE_ORDER.indexOf(a.state) - NODE_ORDER.indexOf(b.state) || (a.created ?? 0) - (b.created ?? 0)) : [], [mode, visible]);
+  const canvas = groupedLayout ?? taskLayout;
+  const levelKey = JSON.stringify([area, change, focus?.id, mode]);
+  const [zoom, setZoom] = useState(1);
+  const [hover, setHover] = useState<string | null>(null);
+  const rel = useMemo(() => {
+    const id = picked?.id ?? (hover && taskLayout?.placed.has(hover) ? hover : null);
+    if (!taskLayout || focus || !id || !taskLayout.placed.has(id)) return null;
+    const linked = related(graphIndex, id);
+    for (const { node } of taskLayout.placed.values()) {
+      if (node.stub && linked.has(node.task.id)) linked.add(node.id);
+    }
+    return linked;
+  }, [taskLayout, focus, picked?.id, hover, graphIndex]);
+  const box = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+  const hasCanvas = !!canvas && visible.length > 0;
+  const fit = () => {
+    const el = box.current;
+    if (!el || !canvas) return;
+    setZoom(Math.max(MIN_ZOOM, Math.min(1, el.clientWidth / canvas.width, el.clientHeight / canvas.height)));
+    el.scrollTo(0, 0);
+  };
+  useLayoutEffect(() => {
+    if (!hasCanvas) return;
+    drag.current = null;
+    setZoom(1);
+  }, [levelKey, hasCanvas]);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const wheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z * (e.deltaY < 0 ? 1.1 : 0.9))));
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, [levelKey, hasCanvas]);
+
+  const filterOptions = [
+    { key: "state", value: state, label: "All states", options: NODE_ORDER.map((s) => ({ value: s, label: NODE[s].label })) },
+    { key: "agent", value: agent, label: "All agents", options: agentOptions },
+    { key: "spec", value: spec, label: "All changes", options: specOptions },
+  ];
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PageBar
-        title="Work graph"
-        note={
-          all.length > 1 ? (
-            <Combobox aria-label="Work graph" size="sm" className="w-60" value={g.id} onValueChange={(v) => v && open(v)} options={all.map((x) => ({ value: x.id, label: x.title, supportingText: `${x.done}/${x.total}`, keywords: x.id }))} />
-          ) : (
-            <span className="truncate font-medium text-foreground">{g.title}</span>
-          )
-        }
-      >
-        <div className="w-44">
-          <Progress aria-label={`${g.done} of ${g.total} tasks done`} value={g.done} max={Math.max(1, g.total)} size="sm" tone={g.total && g.done >= g.total ? "success" : "neutral"} format={() => `${g.done}/${g.total}`} />
+      <PageBar title="Work graph" note={all.length > 1 ? (
+        <Combobox aria-label="Work graph" size="sm" className="w-52" value={g.id} onValueChange={(id) => {
+          const filters = new URLSearchParams();
+          for (const k of FILTER_FIELDS) if (params.get(k)) filters.set(k, params.get(k)!);
+          open([id], filters.size ? "#" + filters : "");
+        }} options={all.map((x) => ({ value: x.id, label: x.title, supportingText: x.done + "/" + x.total, keywords: x.id }))} />
+      ) : <span className="truncate font-medium text-foreground">{g.title}</span>}>
+        <div className="w-36">
+          <Progress aria-label={counts.complete + " of " + counts.total + " tasks complete"} value={counts.complete} max={Math.max(1, counts.total)} size="sm"
+            tone={counts.total && counts.complete >= counts.total ? "success" : "neutral"} format={() => counts.complete + "/" + counts.total} />
         </div>
         <Badge tone={g.autopilot ? "info" : "neutral"} dot title={g.autopilot ? "Ready tasks are briefed to their agents by themselves" : `Nothing starts by itself. Turn it on with: team -p ${project} dag start`}>
           Autopilot {g.autopilot ? "on" : "off"}
@@ -451,97 +650,101 @@ export function GraphView({ project, graphs, item, scope, open, openSpec, now }:
           {g.accept === "harness" ? "Harness reports" : g.auto_accept ? "Turns count as done" : "Each task is checked"}
         </Badge>
         {scope.controls && (
-          <Button size="sm" variant={g.autopilot ? "secondary" : "primary"} loading={pilot.busy === "dag_autopilot"} onClick={() => pilot.run("dag_autopilot", { graph: g.id, on: !g.autopilot })} title={g.autopilot ? "Running tasks finish; nothing new is briefed" : "Brief every ready task's agent now, and each next one as it becomes ready"}>
+          <Button size="sm" variant={g.autopilot ? "secondary" : "primary"} loading={pilot.busy === "dag_autopilot"} onClick={() => pilot.run("dag_autopilot", { graph: g.id, on: !g.autopilot })}>
             {g.autopilot ? "Pause autopilot" : "Start autopilot"}
           </Button>
         )}
-        <SegmentedControl
-          size="sm"
-          aria-label="How to show the graph"
-          value={mode}
-          onValueChange={setMode}
-          options={[
-            { value: "graph", label: "Graph" },
-            { value: "list", label: "List" },
-          ]}
-        />
+        <SegmentedControl size="sm" aria-label="How to show the graph" value={focus ? "graph" : mode}
+          onValueChange={(v) => navigate({ view: v === "graph" ? null : v, change, focus: null, steps: null })}
+          options={[{ value: "graph", label: "Graph" }, { value: "now", label: "Now" }, { value: "table", label: "Table" }]} />
       </PageBar>
 
       <div className="flex min-h-0 flex-1">
         <div className="relative flex min-w-0 flex-1 flex-col">
-          <div className="flex flex-none flex-wrap items-center gap-1.5 border-b border-border px-5 py-2">
-            {counts.map((s) => (
-              <Badge key={s} size="sm" tone={NODE[s].tone} dot title={NODE[s].hint}>
-                {g.counts[s]} {NODE[s].label.toLowerCase()}
-              </Badge>
+          <div className="flex flex-none flex-wrap items-center gap-2 border-b border-border px-5 py-2">
+            <Input type="search" size="sm" aria-label="Search task ID or title" placeholder="Search task ID or title" className="w-48"
+              value={q} onChange={(e) => navigate({ q: e.target.value || null, change }, picked?.id, true)} />
+            {filterOptions.map((filter) => (
+              <Combobox key={filter.key} aria-label={"Filter by " + filter.key} size="sm" className={filter.key === "spec" ? "w-48" : "w-32"}
+                value={filter.value || ANY} onValueChange={(v) => navigate({ [filter.key]: v === ANY ? null : v, change })}
+                options={[{ value: ANY, label: filter.label }, ...filter.options]} />
             ))}
-            {g.total === 0 && <span className="text-[12.5px] text-muted-foreground">No tasks yet. Add one with: team -p {project} dag add NODE --title "…"</span>}
-            <Said said={pilot.said} className="max-w-[60ch] truncate" />
-            {mode === "graph" && g.total > 0 && (
-              <span className="ml-auto flex items-center gap-1">
-                <Button size="sm" variant="ghost" onClick={() => setZoom((z) => Math.max(0.35, z - 0.15))} aria-label="Zoom out">−</Button>
-                <span className="w-10 text-center text-[11.5px] tabular-nums text-muted-foreground">{Math.round(zoom * 100)}%</span>
-                <Button size="sm" variant="ghost" onClick={() => setZoom((z) => Math.min(1.6, z + 0.15))} aria-label="Zoom in">+</Button>
-                <Button size="sm" variant="secondary" onClick={fit}>Fit</Button>
-              </span>
+            {(q || state || agent || spec) && (
+              <Button size="sm" variant="ghost" onClick={() => navigate({ q: null, state: null, agent: null, spec: null, change })}>Clear filters</Button>
             )}
           </div>
+          <div className="flex flex-none flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-5 py-2">
+            {large && (area !== null || focus) && (
+              <nav aria-label="Graph breadcrumb" className="flex max-w-full flex-wrap items-center gap-1 text-[12.5px]">
+                <Button size="sm" variant="ghost" onClick={() => navigate({ ...clearPath, view: null }, null)}>Graph</Button>
+                {area !== null && <><span aria-hidden>›</span>{change !== null || focus
+                  ? <Button size="sm" variant="ghost" onClick={() => navigate({ ...clearPath, area, view: null }, null)}>{area || NO_SPEC}</Button>
+                  : <span aria-current="page">{area || NO_SPEC}</span>}</>}
+                {change !== null && <><span aria-hidden>›</span><span aria-current={focus ? undefined : "page"}>{change || NO_SPEC}</span></>}
+              </nav>
+            )}
+            <div className="flex flex-wrap items-center gap-1">
+              {NODE_ORDER.filter((s) => counts.states[s]).map((s) => (
+                <Badge key={s} size="sm" tone={NODE[s].tone} dot title={NODE[s].hint}>{counts.states[s]} {NODE[s].label.toLowerCase()}</Badge>
+              ))}
+              {counts.lead > 0 && <Badge size="sm" tone="warning">{counts.lead} waiting for lead</Badge>}
+              <Said said={pilot.said} className="max-w-[60ch] truncate" />
+            </div>
+            <div className="ml-auto flex flex-wrap items-center gap-1">
+              {picked && picked.id !== focus?.id && <Button size="sm" variant="secondary" onClick={() => navigate({ focus: picked.id, steps: null, change })}>Show its chain</Button>}
+              {focus && <>
+                <span className="text-[11.5px] text-muted-foreground">Chain of {focus.id} · {steps} steps</span>
+                <Button size="sm" variant="secondary" disabled={!canWiden} onClick={() => navigate({ steps: String(steps + 1) })}>Widen chain</Button>
+                <Button size="sm" variant="ghost" onClick={() => navigate({ focus: null, steps: null })}>Exit focus</Button>
+              </>}
+              {hasCanvas && <>
+                <Button size="sm" variant="ghost" onClick={() => setZoom((z) => Math.max(MIN_ZOOM, z - 0.15))} aria-label="Zoom out">−</Button>
+                <span className="w-10 text-center text-[11.5px] tabular-nums text-muted-foreground">{Math.round(zoom * 100)}%</span>
+                <Button size="sm" variant="ghost" onClick={() => setZoom((z) => Math.min(MAX_ZOOM, z + 0.15))} aria-label="Zoom in">+</Button>
+                <Button size="sm" variant="secondary" onClick={() => fit()}>Fit</Button>
+              </>}
+            </div>
+          </div>
 
-          {mode === "graph" ? (
-            <div
-              ref={box}
-              onPointerDown={down}
-              onPointerMove={move}
-              onPointerUp={() => (drag.current = null)}
-              onPointerCancel={() => (drag.current = null)}
-              className="kn-scroll dag-canvas relative min-h-0 flex-1 cursor-grab overflow-auto active:cursor-grabbing"
-            >
-              <div style={{ width: laid.width * zoom, height: laid.height * zoom }} className="relative mx-auto">
-                <div style={{ width: laid.width, height: laid.height, transform: `scale(${zoom})`, transformOrigin: "0 0" }} className="relative">
-                  <Edges laid={laid} rel={rel} />
-                  {[...laid.placed.values()].map((p) => (
-                    <div key={p.node.id} onPointerEnter={() => setHover(p.node.id)} onPointerLeave={() => setHover(null)}>
-                      <NodeCard p={p} now={now} scope={scope} selected={picked?.id === p.node.id} dim={!!rel && !rel.has(p.node.id)} onPick={() => (picked?.id === p.node.id ? open(g.id) : pick(p.node.id))} />
-                    </div>
-                  ))}
+          {!visible.length ? <GraphEmpty title={g.total ? "No tasks match this view" : "No tasks yet"} /> : canvas ? (
+            <div key={levelKey} ref={box} tabIndex={0} aria-label="Scroll graph canvas"
+              onPointerDown={(e) => {
+                if (e.pointerType === "touch" || (e.target as Element).closest("button") || e.button !== 0) return;
+                const el = e.currentTarget;
+                drag.current = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
+                el.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                const d = drag.current;
+                if (!d) return;
+                e.currentTarget.scrollLeft = d.left - (e.clientX - d.x);
+                e.currentTarget.scrollTop = d.top - (e.clientY - d.y);
+              }}
+              onLostPointerCapture={() => (drag.current = null)}
+              className="kn-scroll dag-canvas relative min-h-0 flex-1 cursor-grab overflow-auto active:cursor-grabbing">
+              <div style={{ width: canvas.width * zoom, height: canvas.height * zoom }} className="relative overflow-hidden">
+                <div style={{ width: canvas.width, height: canvas.height, transform: "scale(" + zoom + ")", transformOrigin: "0 0" }} className="relative">
+                  {groupedLayout && <>
+                    <Edges laid={groupedLayout} />
+                    {[...groupedLayout.placed.values()].map((p) => (
+                      <GroupCard key={p.node.id} p={p} compact={area !== null} onPick={() => navigate(area === null ? { area: p.node.id } : { change: p.node.id }, null)} />
+                    ))}
+                  </>}
+                  {taskLayout && <>
+                    <Edges laid={taskLayout} rel={rel} stateOf={tileState} />
+                    {[...taskLayout.placed.values()].map((p) => p.node.stub
+                      ? <DependencyStub key={p.node.id} p={p} onPick={() => pick(p.node.task, true)} />
+                      : <div key={p.node.id} onPointerEnter={() => setHover(p.node.id)} onPointerLeave={() => setHover(null)}>
+                          <NodeCard p={p} now={now} scope={scope} selected={picked?.id === p.node.id} dim={!!rel && !rel.has(p.node.id)} onPick={() => picked?.id === p.node.id ? close() : pick(p.node.task)} />
+                        </div>)}
+                  </>}
                 </div>
               </div>
             </div>
-          ) : (
-            <div className="kn-scroll min-h-0 flex-1 overflow-auto">
-              <table className="w-full border-collapse text-left text-[13px]">
-                <thead className="sticky top-0 z-10 bg-background">
-                  <tr className="text-[11.5px] text-muted-foreground">
-                    {["State", "Task", "Agent", "Waits for", "Spec", "Time"].map((h) => (
-                      <th key={h} scope="col" className="border-b border-border px-4 py-2 font-medium first:pl-5">{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((n) => (
-                    <tr key={n.id} onClick={() => pick(n.id)} aria-selected={picked?.id === n.id} className={cn("h-10 cursor-pointer border-b border-border hover:bg-muted/40", picked?.id === n.id && "bg-muted/60")}>
-                      <td className="whitespace-nowrap px-4 pl-5">
-                        <span className={cn("inline-flex items-center gap-1.5", NODE[n.state].ink)}>
-                          <NodeGlyph state={n.state} />
-                          {NODE[n.state].label}
-                        </span>
-                      </td>
-                      <td className="max-w-[34ch] px-4">
-                        <span className="block truncate font-medium">{n.title}</span>
-                        <span className="block truncate font-mono text-[11px] text-muted-foreground">{n.id}</span>
-                      </td>
-                      <td className="px-4"><Who name={n.agent} scope={scope} /></td>
-                      <td className="max-w-[26ch] truncate px-4 font-mono text-[11.5px] text-muted-foreground">{n.deps.join(", ") || "—"}</td>
-                      <td className="px-4 font-mono text-[11.5px] text-muted-foreground">{n.spec || "—"}</td>
-                      <td className="whitespace-nowrap px-4 tabular-nums text-muted-foreground">{n.state === "running" && n.started ? span(now - n.started) : n.started && n.ended ? span(n.ended - n.started) : "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+          ) : mode === "now" ? <NowList key={levelKey} nodes={visible} graphNodes={g.nodes} picked={picked?.id} scope={scope} pick={pick} />
+            : <TaskTable key={JSON.stringify([levelKey, state, agent, spec, q])} rows={rows} picked={picked?.id} now={now} scope={scope} pick={pick} />}
         </div>
-        {picked && <Detail key={picked.id} g={g} n={picked} project={project} now={now} scope={scope} pick={pick} openSpec={openSpec} close={() => open(g.id)} />}
+        {picked && <TaskDetail key={picked.id} {...{ g, picked, project, now, scope, openSpec, close }} pick={(id) => { const n = byId.get(id); if (n) pick(n, large && !focus && mode === "graph"); }} />}
       </div>
     </div>
   );

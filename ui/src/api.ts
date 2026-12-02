@@ -314,22 +314,13 @@ export type NodeState = "waiting" | "ready" | "running" | "review" | "done" | "f
 export interface GraphNode {
   id: string;
   title: string;
-  description: string;
   deps: string[];
-  /** What is stored; `state` adds waiting and ready for a pending task. */
-  status: string;
   state: NodeState;
   agent: string;
   spec: string;
   created?: number;
   started?: number | null;
   ended?: number | null;
-  attempts?: number;
-  retries?: number;
-  turn?: number;
-  result?: string;
-  error?: string;
-  spawn?: Record<string, string | number | boolean>;
   /** It should be running, but its agent's process is gone. */
   stalled?: boolean;
   exclusive?: boolean;
@@ -338,6 +329,15 @@ export interface GraphNode {
     round: number;
     verdicts: Record<string, { verdict: "approve" | "conditions" | "return"; round: number; head: string }>;
   };
+}
+
+export interface GraphTask extends GraphNode {
+  description: string;
+  attempts?: number;
+  retries?: number;
+  result?: string;
+  error?: string;
+  spawn?: Record<string, string | number | boolean>;
   history?: { ts: number; by: string; status: string; note?: string }[];
 }
 

@@ -439,12 +439,15 @@ export default function App() {
     setShowRules(false);
   };
   /** Go to one of the project's pages, and to what is open inside it. */
-  const goView = (v: View, ...item: string[]) => {
+  const goPage = (v: View, item: string[], hash = "", replace = false) => {
     if (!pid) return;
-    history.pushState(null, "", viewRoute(pid, v, ...item));
+    const url = viewRoute(pid, v, ...item) + hash;
+    if (replace) history.replaceState(null, "", url);
+    else history.pushState(null, "", url);
     setRoute({ project: pid, view: v, agent: v === "agents" ? route.agent : null, item });
     setShowRules(false);
   };
+  const goView = (v: View, ...item: string[]) => goPage(v, item);
   useEffect(() => {
     const back = () => setRoute(readRoute());
     addEventListener("popstate", back);
@@ -653,7 +656,7 @@ export default function App() {
         </div>
       ) : pid && view === "graph" ? (
         <div className="min-h-0 flex-1">
-          <GraphView project={pid} graphs={graphs} item={route.item} scope={scope} open={(...item) => goView("graph", ...item)} openSpec={(id) => goView("specs", "change", id)} now={now} />
+          <GraphView project={pid} graphs={graphs} item={route.item} scope={scope} open={(item, hash, replace) => goPage("graph", item, hash, replace)} openSpec={(id) => goView("specs", "change", id)} now={now} />
         </div>
       ) : sideOpen ? (
         <div className="min-h-0 flex-1">
