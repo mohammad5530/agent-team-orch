@@ -1048,6 +1048,7 @@ def antigravity_cmd(a):
     # below does not happen.
     allow, deny = ["mcp(team/*)", "command(team)", f"read_file({artifacts_dir()})"], []
     allow += [f"read_file({d})" for d in a.get("read_dirs") or []]     # read, never write: deny rules below still apply
+    allow += [f"mcp({m}/*)" for m in a.get("mcp") or []]               # the agent's own MCP servers, as --mcp gives Codex
     if a["sandbox"] == "read-only":
         allow.append(agy_read_rule())
         deny.append("write_file(*)")
