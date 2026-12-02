@@ -1,0 +1,193 @@
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+import team
+
+
+class LoggingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix=".team-test-", dir=Path.cwd())
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        project = self.root / "workspace"
+        project.mkdir()
+        home = self.root / "state"
+        projects = home / "projects"
+        agents = projects / "sandbox" / "agents"
+        self.env = dict(os.environ, AGENT_TEAM_HOME=str(home), TEAM_PROJECT="sandbox")
+        for key in ("TEAM_AGENT", "TEAM_MCP_LOG"):
+            self.env.pop(key, None)
+        scope = patch.multiple(team, HOME=home, PROJECTS=projects, PROJECT="sandbox", AGENTS=agents)
+        scope.start()
+        self.addCleanup(scope.stop)
+        self.cli("project", "add", "sandbox", "--root", str(project))
+        self.cli("project", "set", "--autopilot-creates-agents", "off", "--group-cap", "arch=0")
+        self.agent = dict(name="archaeology-1", cwd=str(project), backend="codex", sandbox="read-only",
+                          turns=0, model="fixture", group="arch")
+        team.save_agent(self.agent)
+
+    def cli(self, *args, **kwargs):
+        env = kwargs.pop("env", self.env)
+        return subprocess.run([sys.executable, "-B", str(team.TOOL_DIR / "team.py"), *args],
+                              env=env, text=True, encoding="utf-8", capture_output=True, check=True, **kwargs).stdout
+
+    def graph(self, *nodes):
+        team.graph_create("main", accept="harness", nodes=nodes)
+
+    def running(self, nid, name="archaeology-1", since=None):
+        team.graph_edit("main", lambda g: g["nodes"][nid].update(
+            status="running", started=since or time.time() - 120, attempts=1, agent=name))
+
+    def node(self, nid):
+        return team.load_graph("main")["nodes"][nid]
+
+    def run_stub(self, *args, lose_attachment=False):
+        script = ("import json,subprocess,sys; sys.stdin.read(); "
+                  "args=json.loads(sys.argv[2]); "
+                  "subprocess.run([sys.executable,'-B',sys.argv[1],*args],check=True) if args else None; "
+                  "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'FACTS: 1'}}))")
+        cmd = [sys.executable, "-B", "-c", script, str(team.TOOL_DIR / "team.py"), json.dumps(args)]
+        files, msgs, receipts = team.next_turn_messages(self.agent["name"])
+        with patch("team.codex_cmd", return_value=cmd), patch.dict(os.environ, self.env, clear=True):
+            if lose_attachment:
+                with patch("team.dag_turn_done", side_effect=RuntimeError("fixture private text")), patch("team.dag_advance"):
+                    return team.run_turn(self.agent["name"], files, msgs, receipts)
+            return team.run_turn(self.agent["name"], files, msgs, receipts)
+
+    def test_stale_writer_recovers_and_live_writer_is_preserved(self):
+        self.graph(dict(id="stale", agent="writer"), dict(id="live", agent="live"),
+                   dict(id="record", agent="archaeology-1", exclusive=True))
+        team.save_agent(dict(self.agent, name="live", sandbox="workspace-write"))
+        self.running("stale", "writer")
+        self.running("live", "live")
+        team.atomic_write(team.agent_dir("live") / "runner.lock", json.dumps(dict(pid=os.getpid())))
+        team.graph_edit("main", lambda g: g.update(autopilot=True))
+        self.assertEqual(team.dag_advance("main"), [])
+        self.assertEqual(self.node("stale")["status"], "pending")
+        self.assertEqual(self.node("live")["status"], "running")
+        self.assertEqual(self.node("record")["status"], "pending")
+        log = self.cli("logs", "dag", "-n", "5")
+        self.assertIn("agent's runner ended without a report", log)
+        self.assertIn("exclusive task waiting for writers: live", log)
+        self.assertIn("agent missing", log)
+        team.agent_dir("live").joinpath("runner.lock").unlink()
+        with patch("team.start_runner"):
+            self.assertEqual(team.dag_advance("main"), ["record"])
+
+    def test_completed_turn_survives_lost_attachment(self):
+        self.graph(dict(id="reading", agent=self.agent["name"]))
+        self.running("reading")
+        team.enqueue(self.agent["name"], "private brief", node=dict(graph="main", id="reading", attempt=1))
+        self.assertEqual(self.run_stub(lose_attachment=True), "ok")
+        self.assertEqual(self.node("reading")["status"], "running")
+        team.dag_advance("main")
+        self.assertEqual(self.node("reading")["status"], "done")
+        self.assertEqual(self.node("reading")["result"].strip(), "FACTS: 1")
+        log = self.cli("logs", "runner", "-n", "10")
+        self.assertIn("turn start", log)
+        self.assertIn('"exit_code": 0', log)
+        self.assertIn('"traceback"', log)
+        self.assertNotIn("fixture private text", log)
+        self.assertNotIn("private brief", log)
+        self.assertIn("task report attached", self.cli("logs", "dag"))
+
+    def test_answer_turn_can_finish_a_self_blocked_task(self):
+        self.graph(dict(id="reading", agent=self.agent["name"]))
+        self.running("reading")
+        agent_env = dict(self.env, TEAM_AGENT=self.agent["name"])
+        self.cli("dag", "set", "reading", "--status", "blocked", "--note", "Waiting", env=agent_env)
+        team.enqueue(self.agent["name"], "Proceed", qid="Q1")
+        self.assertEqual(self.run_stub("dag", "set", "reading", "--status", "done", "--result", "FACTS: 2"), "ok")
+        self.assertEqual(self.node("reading")["status"], "done")
+        self.assertEqual(self.node("reading")["result"], "FACTS: 2")
+
+    def test_reaccept_accepts_names_before_and_after_graph_option(self):
+        self.graph(dict(id="one", agent=self.agent["name"]), dict(id="two", agent=self.agent["name"]))
+        def reset(g):
+            for n in g["nodes"].values():
+                n.update(status="review", result="FACTS: 1")
+        for args in (("-g", "main", "one", "two"), ("one", "two", "-g", "main")):
+            team.graph_edit("main", reset)
+            out = self.cli("dag", "reaccept", *args)
+            self.assertIn("one: done", out)
+            self.assertIn("two: done", out)
+
+    def test_group_wait_label_and_runner_events(self):
+        adir = team.agent_dir(self.agent["name"])
+        team.atomic_write(adir / "runner.lock", json.dumps(dict(pid=os.getpid())))
+        team.atomic_write(adir / "turn.wait", json.dumps(dict(runner=os.getpid(), reason="group cap")))
+        self.assertIn("waiting for a slot in group arch", self.cli("list"))
+        adir.joinpath("runner.lock").unlink()
+        adir.joinpath("turn.wait").unlink()
+        team.enqueue(self.agent["name"], "fixture")
+        def pause(_):
+            team.atomic_write(adir / "stop.flag", "")
+        with patch("team.reserve_turn", side_effect=lambda name, slot, held: held.update(reason="group cap", group="arch")), \
+                patch("team.time.sleep", side_effect=pause):
+            team.cmd_run(team._ns(name=self.agent["name"]))
+        log = self.cli("logs", "runner")
+        for s in ("runner start", "waiting for turn", "group cap", "runner exit", "stopped before turn"):
+            self.assertIn(s, log)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job flags")
+    def test_windows_breakaway_refusal_is_logged(self):
+        with patch("team.subprocess.Popen", side_effect=[PermissionError("private error text"), object()]) as spawn:
+            team.spawn_runner(self.agent["name"], self.env)
+        self.assertTrue(spawn.call_args_list[0].kwargs["creationflags"] & 0x01000000)
+        self.assertFalse(spawn.call_args_list[1].kwargs["creationflags"] & 0x01000000)
+        log = self.cli("logs", "runner")
+        self.assertIn("breakaway fallback", log)
+        self.assertNotIn("private error text", log)
+
+    def test_rotation_keeps_three_backups(self):
+        handler = team.RotatingFileHandler
+        def small_file(path, **kwargs):
+            return handler(path, **dict(kwargs, maxBytes=200))
+        with patch("team.RotatingFileHandler", side_effect=small_file):
+            for i in range(15):
+                team.diagnostic("runner", "fixture", agent=self.agent["name"], index=i)
+        path = team.diagnostic_path("runner")
+        self.assertEqual(sorted(p.name for p in path.parent.glob("runner.log*")),
+                         ["runner.log", "runner.log.1", "runner.log.2", "runner.log.3"])
+        self.assertIn('"index": 14', self.cli("logs", "runner", "-n", "1"))
+
+    def test_server_logs_metadata_and_shutdown(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        proc = subprocess.Popen([sys.executable, "-B", str(team.TOOL_DIR / "team.py"), "serve", "--port", str(port)],
+                                env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            line = proc.stdout.readline()
+            url = line.split()[2]
+            data = json.dumps(dict(project="sandbox", action="note", text="private message body")).encode()
+            req = urllib.request.Request(url + "/api/act", data=data, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                self.assertTrue(json.load(response)["ok"])
+            team.atomic_write(team.HOME / "server.json", json.dumps(dict(pid=proc.pid)))
+            self.assertIn("dashboard server stopped", self.cli("app", "--stop"))
+            self.assertEqual(proc.wait(timeout=5), 0)
+            log = self.cli("logs", "server", "-n", "10")
+            for s in ("server start", '"version"', "dashboard action", '"action": "note"', "server shutdown", "team app --stop"):
+                self.assertIn(s, log)
+            self.assertNotIn("private message body", log)
+            rpc = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(
+                name="team_logs", arguments=dict(kind="server", lines=1)))
+            self.assertIn("server shutdown", self.cli("mcp", input=json.dumps(rpc) + "\n"))
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.communicate(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

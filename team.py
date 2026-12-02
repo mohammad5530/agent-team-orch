@@ -31,6 +31,7 @@ Lead commands
   team list [--group G]                        every agent and its state
   team status                                  one screen: agents, questions, specs, work graphs, tokens
   team inbox [--peek]                          unread questions, notes and finished turns
+  team logs [server|runner|dag] [-n N] [-f]     tail the tool's diagnostic logs
   team wait [--timeout S]                      block until something arrives, print it, exit
   team log NAME [--turn N] [--all] [--verbose] readable transcript
   team last NAME                               the agent's last report
@@ -84,16 +85,22 @@ repository, so worktrees and branch switches do not affect it.
 """
 import argparse
 import json
+import logging
 import mimetypes
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from functools import lru_cache
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+VERSION = "1.0"
 
 TOOL_DIR = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("AGENT_TEAM_HOME") or (Path.home() / ".agent-team"))
@@ -223,6 +230,76 @@ class locked:
 def actor():
     """Who is acting: the owner on the dashboard, the agent whose turn this is, or the lead."""
     return ACTING or os.environ.get("TEAM_AGENT") or "lead"
+
+
+def diagnostic_path(kind):
+    base = HOME if kind == "server" else PROJECTS / PROJECT
+    return base / "logs" / f"{kind}.log"
+
+
+def diagnostic(kind, event, *, level=logging.INFO, error=None, **fields):
+    """Write metadata only. Exception arguments can contain tool input or output."""
+    threshold = getattr(logging, os.environ.get("TEAM_LOG_LEVEL", "INFO").upper(), logging.INFO)
+    if not isinstance(threshold, int):
+        threshold = logging.INFO
+    if level < threshold or (kind != "server" and PROJECT is None):
+        return
+    if error is not None:
+        fields["exception"] = type(error).__name__
+        fields["traceback"] = [{"file": Path(frame.filename).name, "line": frame.lineno, "function": frame.name}
+                               for frame in traceback.extract_tb(error.__traceback__)]
+    path = diagnostic_path(kind)
+    try:
+        with locked(path):
+            with_handler = RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3,
+                                               encoding="utf-8", delay=True)
+            try:
+                with_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+                record = logging.LogRecord(kind, level, "", 0, "%s %s", (event, json.dumps(fields)), None)
+                with_handler.handle(record)
+            finally:
+                with_handler.close()
+    except OSError:
+        pass
+
+
+def cmd_logs(args):
+    from collections import deque
+    if args.kind not in ("server", "runner", "dag"):
+        die("choose a server, runner or dag log")
+    if type(args.lines) is not int or args.lines < 0:
+        die("log line count must be non-negative")
+    if args.kind != "server" and PROJECT is None:
+        resolve_project(getattr(args, "project", None))
+    path = diagnostic_path(args.kind)
+    if not path.is_file():
+        die(f"no {args.kind} log at {path}")
+    try:
+        with path.open("rb") as stream:
+            for line in deque(stream, maxlen=args.lines):
+                print(line.decode("utf-8", "replace").rstrip("\r\n"), flush=True)
+            position = stream.tell()
+            identity = os.fstat(stream.fileno()).st_ino
+        until = time.monotonic() + args.wait_seconds if args.wait_seconds else None
+        while args.follow and (until is None or time.monotonic() < until):
+            time.sleep(0.25)
+            try:
+                with path.open("rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if info.st_ino != identity or info.st_size < position:
+                        position, identity = 0, info.st_ino
+                    stream.seek(position)
+                    while line := stream.readline():
+                        if not line.endswith(b"\n"):
+                            break
+                        position = stream.tell()
+                        print(line.decode("utf-8", "replace").rstrip("\r\n"), flush=True)
+            except FileNotFoundError:
+                continue                     # rotation temporarily removes the current file
+    except KeyboardInterrupt:
+        pass
+    except OSError:
+        die(f"could not read {path}")
 
 
 def read_json(path, default=None):
@@ -566,6 +643,17 @@ def active_turn(name):
     return t if t and pid_alive(t.get("runner")) else None
 
 
+def attach_graph_task(name, graph, node):
+    path = agent_dir(name) / "turn.active"
+    with locked(path):
+        turn = active_turn(name)
+        if not turn:
+            die("submit the task result during an active turn")
+        ref = dict(graph=graph, id=node["id"], attempt=node.get("attempts"))
+        turn.setdefault("resumed_tasks", {})[f"{graph}/{node['id']}"] = ref
+        atomic_write(path, json.dumps(turn))
+
+
 def running_label(turn, quiet=0):
     elapsed = age(turn["started"])
     if quiet >= QUIET_SECONDS:
@@ -585,7 +673,7 @@ def state_of(a, show_quiet=False):
         held = read_json(agent_dir(name) / "turn.wait") or {}
         if held.get("runner") == pid:    # the runner waits for a turn slot: nothing is working yet
             group = a.get("group")
-            return "pending", f"waiting for a {group} slot" if group else "waiting for a turn slot"
+            return "pending", f"waiting for a slot in group {group}" if group else "waiting for a turn slot"
         return "starting", "starting"
     if pending(name):
         return "pending", "message pending (no runner)"
@@ -740,17 +828,19 @@ def gather_images(args):
 
 
 def spawn_runner(name, env):
-    log = open(agent_dir(name) / "runner.log", "ab")
     cmd = [sys.executable, str(TOOL_DIR / "team.py"), "-p", PROJECT, "_run", name]
-    kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(HOME), env=env)
-    if os.name == "nt":
-        base = NO_WINDOW | 0x00000200                 # NEW_PROCESS_GROUP
-        try:
-            subprocess.Popen(cmd, creationflags=base | 0x01000000, **kw)   # BREAKAWAY_FROM_JOB
-        except OSError:
-            subprocess.Popen(cmd, creationflags=base, **kw)
-    else:
-        subprocess.Popen(cmd, start_new_session=True, **kw)
+    with open(agent_dir(name) / "runner.log", "ab") as log:
+        kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(HOME), env=env)
+        if os.name == "nt":
+            base = NO_WINDOW | 0x00000200                 # NEW_PROCESS_GROUP
+            try:
+                subprocess.Popen(cmd, creationflags=base | 0x01000000, **kw)   # BREAKAWAY_FROM_JOB
+            except OSError as e:
+                diagnostic("runner", "breakaway fallback", agent=name, pid=os.getpid(),
+                           level=logging.WARNING, winerror=getattr(e, "winerror", None))
+                subprocess.Popen(cmd, creationflags=base, **kw)
+        else:
+            subprocess.Popen(cmd, start_new_session=True, **kw)
 
 
 def start_runner(name):
@@ -1157,7 +1247,7 @@ def scan_event(backend, ev, st):
 
 # ------------------------------------------------------------------ runner
 
-def reserve_turn(name, slot):
+def reserve_turn(name, slot, held=None):
     """Serialize admission, including runners that have not launched their backend yet."""
     with locked(PROJECTS / PROJECT / "turn-slots"):
         p = project_info()
@@ -1175,6 +1265,9 @@ def reserve_turn(name, slot):
             elif active_turn(other):
                 groups.append(a.get("group") or "")
         if len(groups) >= total_cap or (group_cap is not None and groups.count(group) >= group_cap):
+            if held is not None:
+                held.update(reason="group cap" if group_cap is not None and groups.count(group) >= group_cap
+                            else "turn slot", group=group)
             return False
         atomic_write(slot, json.dumps(dict(runner=os.getpid(), group=group)))
         return True
@@ -1248,6 +1341,8 @@ def run_turn(name, files, msgs, answer_receipts=()):
     n = a.get("turns", 0) + 1
     tdir = adir / "turns"
     tdir.mkdir(exist_ok=True)
+    while (read_json(tdir / f"{n:04d}.meta.json") or {}).get("ended"):
+        n += 1
     base = tdir / f"{n:04d}"
     fresh = not a.get("thread_id")
     body = message_block(msgs, questions(name), backend)
@@ -1293,6 +1388,8 @@ def run_turn(name, files, msgs, answer_receipts=()):
     atomic_write(adir / "gitconfig", gitcfg)
     env["GIT_CONFIG_GLOBAL"] = str(adir / "gitconfig")
     st = dict(status="ok", error="", usage={}, last="", thread_id=a.get("thread_id"))
+    rc = None
+    diagnostic("runner", "turn start", agent=name, pid=os.getpid(), turn=n, backend=backend)
     lim, breaches = a.get("limits") or {}, []
     try:
         dirty_before = dirty_files(a["cwd"])     # what was already changed, so the turn is not blamed for it
@@ -1377,23 +1474,26 @@ def run_turn(name, files, msgs, answer_receipts=()):
                         cur["thread_id"] = st["thread_id"]
                         save_agent(cur)
             rc = proc.wait()
+            proc.stdout.close()
         if rc != 0 and st["status"] == "ok":
             st["status"] = "failed"
             st["error"] = (st["error"] or read_text(base.with_suffix(".stderr.txt"))[-1500:]
                            or f"{backend} exited with code {rc}")
     except Exception as e:          # CLI missing, bad cwd ...
         st["status"], st["error"] = "failed", f"{type(e).__name__}: {e}"
+        diagnostic("runner", "turn exception", agent=name, turn=n, level=logging.ERROR, error=e)
 
     turn_over.set()
     try:
         deliver_tells(name)
     except Exception:
         pass
-    status = "stopped" if (adir / "stop.flag").exists() else st["status"]
-    try:
-        (adir / "turn.active").unlink()
-    except OSError:
-        pass
+    status = "stopped" if rc != 0 and (adir / "stop.flag").exists() else st["status"]
+    active = adir / "turn.active"
+    refs = {f"{ref['graph']}/{ref['id']}": ref for m in msgs if (ref := m.get("node"))}
+    with locked(active):
+        refs.update((read_json(active) or {}).get("resumed_tasks") or {})
+        active.unlink(missing_ok=True)
     last_msg = read_text(last_path).strip() or st["last"]
     if last_msg and not last_path.exists():
         atomic_write(last_path, last_msg)
@@ -1404,12 +1504,26 @@ def run_turn(name, files, msgs, answer_receipts=()):
         breaches += turn_breaches(a, changed)
     except Exception as e:
         print(f"scope check of {name}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        diagnostic("runner", "scope check exception", agent=name, turn=n, level=logging.ERROR, error=e)
 
     def short(x):
         return os.path.relpath(x, a["cwd"]) if _inside(x, a["cwd"]) else x
     for b in breaches:
         if b["kind"] == "path":
             b["what"] = short(b["what"])
+
+    meta.update(ended=time.time(), status=status, usage=st["usage"], error=st["error"],
+                changed=[short(x) for x in changed][:300], breaches=breaches[:30], graph_tasks=list(refs.values()))
+    atomic_write(base.with_suffix(".meta.json"), json.dumps(meta, indent=2))
+    diagnostic("runner", "turn end", agent=name, pid=os.getpid(), turn=n, status=status,
+               seconds=int(meta["ended"] - started), exit_code=rc)
+    for nd in refs.values():
+        try:
+            dag_turn_done(nd["graph"], nd["id"], name, status, last_msg, n, st["error"], breaches,
+                          attempt=nd.get("attempt"), advance=False)
+        except Exception as e:
+            diagnostic("runner", "task attachment exception", agent=name, turn=n, graph=nd["graph"], task=nd["id"],
+                       level=logging.ERROR, error=e)
 
     a = load_agent(name)            # the thread id was saved during the turn
     a["turns"] = n
@@ -1431,9 +1545,6 @@ def run_turn(name, files, msgs, answer_receipts=()):
             os.replace(f, done / f"{n:04d}-{f.name}")
         except OSError:
             pass
-    meta.update(ended=time.time(), status=status, usage=st["usage"], error=st["error"],
-                changed=[short(x) for x in changed][:300], breaches=breaches[:30])
-    atomic_write(base.with_suffix(".meta.json"), json.dumps(meta, indent=2))
     emit(name, "turn_done" if status == "ok" else "turn_" + status, turn=n,
          seconds=int(time.time() - started), usage=st["usage"], text=last_msg, error=st["error"],
          open_questions=sorted(open_questions(name)))
@@ -1441,14 +1552,8 @@ def run_turn(name, files, msgs, answer_receipts=()):
         emit(name, "guard", turn=n, breaches=breaches[:30],
              text=f"{name} tripped {len(breaches)} of its limits in turn {n} (done, or tried and blocked): "
              + "; ".join(f"{b['what']} ({b['why']})" for b in breaches[:6]))
-    for m in msgs:                  # a brief that was a task of a work graph: record how it ended
-        nd = m.get("node") or {}
-        if nd.get("graph") and nd.get("id"):
-            try:
-                dag_turn_done(nd["graph"], nd["id"], name, status, last_msg, n, st["error"], breaches,
-                              attempt=nd.get("attempt"))
-            except Exception as e:
-                print(f"work graph {nd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+    if refs:
+        dag_advance()
     return status
 
 
@@ -1477,6 +1582,18 @@ def next_turn_messages(name):
 
 def cmd_run(args):
     name = args.name
+    diagnostic("runner", "runner start", agent=name, pid=os.getpid())
+    reason = "exception"
+    try:
+        reason = run_agent(name)
+    except BaseException as e:
+        diagnostic("runner", "runner exception", agent=name, pid=os.getpid(), level=logging.ERROR, error=e)
+        raise
+    finally:
+        diagnostic("runner", "runner exit", agent=name, pid=os.getpid(), reason=reason)
+
+
+def run_agent(name):
     adir = agent_dir(name)
     lock = adir / "runner.lock"
     deadline = time.time() + 5
@@ -1495,7 +1612,7 @@ def cmd_run(args):
                     pass
                 continue
             if time.time() > deadline:
-                return               # the live runner will pick the message up
+                return "another runner owns the agent"
             time.sleep(0.3)
     try:
         (adir / "stop.flag").unlink(missing_ok=True)
@@ -1503,21 +1620,23 @@ def cmd_run(args):
         while True:
             files, msgs, receipts = next_turn_messages(name)
             if not msgs:
-                break
-            while not (adir / "stop.flag").exists() and not reserve_turn(name, slot):
+                return "queue empty"
+            held = {}
+            while not (adir / "stop.flag").exists() and not reserve_turn(name, slot, held):
                 # Held by a turn or group cap: say so, so the agent is not shown as working meanwhile.
                 if not (adir / "turn.wait").exists():
-                    atomic_write(adir / "turn.wait", json.dumps(dict(runner=os.getpid(), since=time.time())))
+                    atomic_write(adir / "turn.wait", json.dumps(dict(runner=os.getpid(), since=time.time(), **held)))
+                    diagnostic("runner", "waiting for turn", agent=name, pid=os.getpid(), **held)
                 time.sleep(5)
             (adir / "turn.wait").unlink(missing_ok=True)
             if (adir / "stop.flag").exists():
-                break
+                return "stopped before turn"
             try:
                 status = run_turn(name, files, msgs, receipts)
             finally:
                 slot.unlink(missing_ok=True)
             if status != "ok":
-                break                # leave later messages queued; the lead decides
+                return f"turn {status}"
     finally:
         try:
             (adir / "turn.wait").unlink(missing_ok=True)
@@ -3324,6 +3443,19 @@ def node_log(n, what, note="", by=None):
     n["history"] = (n.get("history") or [])[-60:] + [dict(ts=time.time(), by=by or actor(), status=what, note=note or "")]
 
 
+def agent_set_block(n, name):
+    blocker = None
+    for entry in reversed(n.get("history") or []):
+        if entry["status"] == "note":
+            continue
+        if entry["status"] != "blocked":
+            break
+        blocker = entry.get("by")
+        if blocker in RESERVED:
+            return False
+    return blocker == name
+
+
 def graph_cycle(nodes):
     """The tasks caught in a dependency cycle, or None."""
     left = {i: sum(1 for d in n.get("deps") or [] if d in nodes) for i, n in nodes.items()}
@@ -3632,34 +3764,113 @@ def notify_ready_for_lead(g, n):
         atomic_write(out / name, json.dumps(ev, indent=2))
 
 
+def recover_graph_task(g, n):
+    name = n.get("agent")
+    if not name or name in RESERVED or runner_pid(name) or active_turn(name):
+        return
+    adir = agent_dir(name)
+    active = read_json(adir / "turn.active") or {}
+    if pid_alive(active.get("pid")):
+        return
+    started = n.get("started") or 0
+    key = (g["id"], n["id"])
+    for path in sorted((adir / "turns").glob("*.meta.json"), reverse=True):
+        meta = read_json(path) or {}
+        if (meta.get("started") or 0) < started:
+            break
+        refs = meta.get("graph_tasks")
+        if refs is None:
+            refs = [m.get("node") or {} for m in meta.get("messages") or []]
+        ref = next((r for r in refs if (r.get("graph"), r.get("id")) == key
+                    and r.get("attempt", n.get("attempts")) == n.get("attempts")), None)
+        if meta.get("ended") and meta.get("status") and ref:
+            report = read_text(path.with_name(path.name.replace(".meta.json", ".last.md")))
+            if not report:
+                events = path.with_name(path.name.replace(".meta.json", ".events.jsonl"))
+                report = next((e["text"] for e in reversed(turn_entries(events, meta.get("backend") or "codex"))
+                               if e["kind"] == "message"), "")
+            res = {}
+            record_task_result(g, n["id"], name, meta["status"], report, meta["turn"], meta.get("error") or "",
+                               meta.get("breaches"), ref.get("attempt"), res)
+            if res:
+                # Save before removing any queued brief or reporting the recovery.
+                save_graph(g)
+                log_task_attachment(g["id"], n["id"], name, meta["turn"], res)
+                if res.get("blocked_build"):
+                    emit(name, "dag", graph=g["id"], node=res["blocked_build"], status="blocked", text=res["reason"])
+            break
+    if n.get("status") == "running":
+        if time.time() - started < 20:
+            return                  # the detached runner may still be starting
+        note = "agent's runner ended without a report"
+        harness_reopen(n, note)
+        save_graph(g)
+        diagnostic("dag", "stale task recovered", graph=g["id"], task=n["id"], agent=name, note=note)
+    with delivery_lock(name):
+        for path in pending(name):
+            ref = (read_json(path) or {}).get("node") or {}
+            if (ref.get("graph"), ref.get("id")) == key:
+                archive_message(path, "recovered")
+
+
 def reserve_graph_tasks(gid, only):
     with graph_lock():
         graphs = all_graphs()
         creates_agents = autopilot_creates_agents(project_info())
-        agents = {a["name"] for a in all_agents()}
+        agents = {a["name"]: a for a in all_agents()}
         running, ready = [], []
+        deferred = {}
+        waiting_slots = {}
+        ready_count = 0
+        for g in graphs:
+            for n in g["nodes"].values():
+                if n.get("status") == "running":
+                    recover_graph_task(g, n)
         for g in graphs:
             for n in g["nodes"].values():
                 state = node_state(g, n)
                 who = n.get("agent")
                 if state == "running":
                     running.append(n)
-                if state != "ready" or not who:
+                    waiting = read_json(agent_dir(who) / "turn.wait") if who in agents else None
+                    if waiting and pid_alive(waiting.get("runner")):
+                        waiting_slots[f"{g['id']}/{n['id']}"] = dict(
+                            agent=who, reason=waiting.get("reason") or "turn slot", group=agents[who].get("group") or "")
+                if state != "ready":
                     continue
+                selected = (g["id"] == gid and n["id"] == only) if only else g.get("autopilot")
+                if selected:
+                    ready_count += 1
+                task = f"{g['id']}/{n['id']}"
                 if who == "lead":
                     notify_ready_for_lead(g, n)
+                    if selected:
+                        deferred[task] = "ready for the lead"
                 elif who not in RESERVED and (who in agents or creates_agents):
                     if g.get("autopilot") or (only and g["id"] == gid and n["id"] == only):
-                        ready.append((g, n))
+                        if who:
+                            ready.append((g, n))
+                        elif selected:
+                            deferred[task] = "agent missing"
+                elif selected:
+                    deferred[task] = "agent missing"
         # An exclusive task (a recording window, a Linux lane) runs alone among agents that write: read-only agents
         # (reviewers, researchers) build nothing, so they keep working while it waits for its turn and while it runs.
-        sandbox = {a["name"]: a.get("sandbox") for a in all_agents()}
-        writes = lambda n: sandbox.get(n.get("agent")) != "read-only"
+        writes = lambda n: agents.get(n.get("agent"), {}).get("sandbox") != "read-only"
+        def defer_writers(reason):
+            for g, n in ready:
+                if (writes(n) or n.get("exclusive")) and (not only or (g["id"] == gid and n["id"] == only)):
+                    deferred[f"{g['id']}/{n['id']}"] = reason
+
+        writers = sorted({n["agent"] for n in running if n.get("agent") and writes(n)})
         if any(n.get("exclusive") for n in running):
-            ready = [(g, n) for g, n in ready if not writes(n)]
+            defer_writers("exclusive task running")
+            ready = [(g, n) for g, n in ready if not writes(n) and not n.get("exclusive")]
         exclusive = next(((g, n) for g, n in ready if n.get("exclusive")), None)
         if exclusive:
-            readers = [(g, n) for g, n in ready if not writes(n)]
+            defer_writers("exclusive task waiting for writers: " + ", ".join(writers) if writers
+                          else "exclusive task has priority")
+            readers = [(g, n) for g, n in ready if not writes(n) and not n.get("exclusive")]
             ready = readers + ([] if any(writes(n) for n in running) else [exclusive])
         if only:
             ready = [(g, n) for g, n in ready if g["id"] == gid and n["id"] == only]
@@ -3669,7 +3880,9 @@ def reserve_graph_tasks(gid, only):
         for g, n in ready:
             who = n["agent"]
             if who in busy:
+                deferred[f"{g['id']}/{n['id']}"] = "agent busy"
                 continue
+            deferred.pop(f"{g['id']}/{n['id']}", None)
             busy.add(who)
             n.update(status="running", started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
             n.pop("error", None)
@@ -3679,21 +3892,20 @@ def reserve_graph_tasks(gid, only):
             todo.append((g, n))
         for g in changed.values():
             save_graph(g)
-        return todo, creates_agents
+        return todo, creates_agents, ready_count, deferred, waiting_slots
 
 
 def dag_advance(gid=None, only=None):
     """Schedule across the project. Return the tasks briefed in the caller's graph."""
-    todo, creates_agents = reserve_graph_tasks(gid, only)
-    started = []
+    todo, creates_agents, ready_count, deferred, waiting_slots = reserve_graph_tasks(gid, only)
+    started, briefed = [], []
     for g, n in todo:
         nid, graph = n["id"], g["id"]
         context = [dict(label=f"Result of task {d} ({g['nodes'][d].get('title', d)})", text=g["nodes"][d]["result"])
                    for d in n.get("deps") or [] if (g["nodes"].get(d) or {}).get("result")]
-        ref = dict(graph=graph, id=nid)
+        ref = dict(graph=graph, id=nid, attempt=n["attempts"])
         note = ""
         if g.get("accept") == "harness":
-            ref["attempt"] = n["attempts"]
             note, review_context = harness_handoff(g, n)
             context.extend(review_context)
         brief = node_brief(g, n, note)
@@ -3713,7 +3925,9 @@ def dag_advance(gid=None, only=None):
                         task.update(status="pending", started=None, attempts=task["attempts"] - 1)
                         node_log(task, "pending", "agent unavailable", by="autopilot")
                 graph_edit(graph, unreserve)
+                deferred[f"{graph}/{nid}"] = "agent missing"
                 continue
+            briefed.append(f"{graph}/{nid}")
             if graph == gid:
                 started.append(nid)
         except (SystemExit, OSError) as e:
@@ -3725,6 +3939,11 @@ def dag_advance(gid=None, only=None):
                     n2.update(status="failed", error=why, ended=time.time())
                     node_log(n2, "failed", why, by="autopilot")
             graph_edit(graph, fail)
+            deferred[f"{graph}/{nid}"] = "briefing failed"
+    diagnostic("dag", "scheduling pass", graph=gid, ready=ready_count, briefed=briefed, deferred=deferred,
+               waiting_slots=waiting_slots)
+    diagnostic("dag", "scheduling scope", level=logging.DEBUG, graph=gid, task=only,
+               autopilot_creates_agents=creates_agents)
     return started
 
 
@@ -3804,52 +4023,63 @@ def harness_accept(g, n, report, res):
     return "review", "waiting for the lead's check"
 
 
-def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None, attempt=None):
-    """The turn that worked on a task ended: record it, and start what that unblocks."""
-    res = {}
-
-    def fn(g):
-        n = g["nodes"].get(nid)
-        if not n:
-            return
-        harness = g.get("accept") == "harness"
-        if harness and (n.get("agent") != agent or (attempt is not None and attempt != n.get("attempts"))):
-            return
-        n["turn"] = turn
-        submitted = n.pop("harness_report", None) if harness else None
-        result = submitted or report
-        if n.get("status") != "running":         # the agent or the lead already moved it
-            if result and not n.get("result"):
-                n["result"] = result[:8000]
-            return
-        n["ended"] = time.time()
-        if status == "ok" and harness and not breaches:
-            n["status"], note = harness_accept(g, n, result, res)
-        elif status == "ok":
-            n["status"] = "done" if g.get("auto_accept") and not breaches else "review"
-            note = "turn finished" + ("" if n["status"] == "done" else "; waiting for the lead's check") \
-                + (f"; it tripped {len(breaches)} of its limits, so it needs a look" if breaches else "")
-        elif status != "stopped" and n.get("attempts", 1) <= int(n.get("retries") or 0):
-            n["status"], note = "pending", f"turn {status}; retrying ({n.get('attempts', 1)} of {n.get('retries')} retries used)"
-        else:
-            n["status"], n["error"] = "failed", (error or f"the turn was {status}")[:1500]
-            note = n["error"]
-        if harness or result:
-            n["result"] = (result or "")[:8000]
-        node_log(n, n["status"], note, by=agent)
-        left = [x for x in g["nodes"].values() if x.get("status") not in ("done", "skipped")]
-        res.update(status=n["status"], title=n.get("title") or nid, left=len(left), total=len(g["nodes"]))
-    try:
-        graph_edit(gid, fn)
-    except (SystemExit, TimeoutError):
+def record_task_result(g, nid, agent, status, report, turn, error, breaches, attempt, res):
+    n = g["nodes"].get(nid)
+    if not n:
         return
+    harness = g.get("accept") == "harness"
+    if n.get("agent") != agent or (attempt is not None and attempt != n.get("attempts")):
+        return
+    if turn <= (n.get("turn") or 0) and n.get("status") != "running":
+        return
+    n["turn"] = turn
+    submitted = n.pop("harness_report", None) if harness else None
+    result = submitted or report
+    if n.get("status") != "running":         # the agent or the lead already moved it
+        if result and not n.get("result"):
+            n["result"] = result[:8000]
+        return
+    n["ended"] = time.time()
+    if status == "ok" and harness and not breaches:
+        n["status"], note = harness_accept(g, n, result, res)
+    elif status == "ok":
+        n["status"] = "done" if g.get("auto_accept") and not breaches else "review"
+        note = "turn finished" + ("" if n["status"] == "done" else "; waiting for the lead's check") \
+            + (f"; it tripped {len(breaches)} of its limits, so it needs a look" if breaches else "")
+    elif status != "stopped" and n.get("attempts", 1) <= int(n.get("retries") or 0):
+        n["status"], note = "pending", f"turn {status}; retrying ({n.get('attempts', 1)} of {n.get('retries')} retries used)"
+    else:
+        n["status"], n["error"] = "failed", (error or f"the turn was {status}")[:1500]
+        note = n["error"]
+    if harness or result:
+        n["result"] = (result or "")[:8000]
+    node_log(n, n["status"], note, by=agent)
+    res["note"] = note
+    left = [x for x in g["nodes"].values() if x.get("status") not in ("done", "skipped")]
+    res.update(status=n["status"], title=n.get("title") or nid, left=len(left), total=len(g["nodes"]))
+
+
+def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None, attempt=None, advance=True):
+    """Record a completed graph turn, then let autopilot work on newly ready tasks."""
+    res = {}
+    graph_edit(gid, lambda g: record_task_result(g, nid, agent, status, report, turn, error, breaches, attempt, res))
     if res:
+        log_task_attachment(gid, nid, agent, turn, res)
         text = f"{res['title']}: {res['status']}" + (f". The whole graph is done ({res['total']} tasks)." if not res["left"] else "")
         emit(agent, "dag", graph=gid, node=nid, status=res["status"], text=text)
         if res.get("blocked_build"):
             emit(agent, "dag", graph=gid, node=res["blocked_build"], status="blocked", text=res["reason"])
-    dag_advance(gid)
+    if advance:
+        dag_advance(gid)
 
+
+def log_task_attachment(gid, nid, name, turn, res):
+    # Failure notes can contain backend output. Harness notes come from the parser.
+    note = res.get("note") or ""
+    if res["status"] == "failed":
+        note = "turn failed"
+    diagnostic("dag", "task report attached", graph=gid, task=nid, agent=name, turn=turn,
+               outcome=res["status"], note=note)
 
 DAG_STATE_ORDER = ("running", "review", "ready", "failed", "blocked", "waiting", "done", "skipped")
 
@@ -4024,6 +4254,7 @@ def cmd_dag(args):
                 die(f"no task {', '.join(sorted(missing))} in graph {gid}")
         graph_edit(gid, fn)
         for nid, status, note in done_:
+            diagnostic("dag", "reaccepted report", graph=gid, task=nid, outcome=status, note=note)
             print(f"{nid}: {status} ({note})")
         if not done_:
             print("no task in review" + (" among those named" if want else ""))
@@ -4105,11 +4336,26 @@ def cmd_dag(args):
 
         def fn(g):
             n = g["nodes"].get(nid) or die(f"no task {nid!r} in graph {gid} (team dag show{'' if gid == 'main' else ' -g ' + gid})")
-            if g.get("accept") == "harness" and status == "done" and os.environ.get("TEAM_AGENT"):
-                if n.get("agent") != me(args) or n.get("status") != "running":
-                    die("an agent can submit a harness report only for its own running task. Ask the lead.")
-                if not args.result:
+            name = os.environ.get("TEAM_AGENT")
+            blocked = n.get("status") == "blocked"
+            resumes = name and blocked and status in ("running", "done")
+            if name and (blocked or status == "blocked"):
+                if n.get("agent") != name:
+                    die(f"{nid} is assigned to another agent. Ask the lead.")
+                if blocked and (args.agent is not None or status not in (None, "blocked", "running", "done")
+                                or (resumes and not agent_set_block(n, name))):
+                    die(f"only the lead can move {nid} from this block")
+            if resumes and status == "done" and not (args.result or "").strip():
+                die("finishing a blocked task requires a result")
+            if g.get("accept") == "harness" and status == "done" and name:
+                if n.get("agent") != name or (n.get("status") != "running" and not resumes):
+                    die("an agent can submit a harness report only for its own running or self-blocked task")
+                if not (args.result or "").strip():
                     die("submit your harness report with --result or in your final response")
+                attach_graph_task(name, gid, n)
+                if resumes:
+                    n.update(status="running", ended=None)
+                    node_log(n, "running", args.note or "resumed after a self-set block")
                 n["harness_report"] = args.result[:8000]
                 res["submitted"] = True
                 return
@@ -4135,7 +4381,11 @@ def cmd_dag(args):
             if status and status != n.get("status"):
                 n["status"] = status
                 if status == "running":
-                    n.update(started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
+                    if resumes:
+                        attach_graph_task(name, gid, n)
+                        n["ended"] = None
+                    else:
+                        n.update(started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
                 elif status == "pending":
                     n.update(started=None, ended=None)
                     n.pop("error", None)
@@ -4144,8 +4394,10 @@ def cmd_dag(args):
                 if status == "failed" and args.note:
                     n["error"] = args.note
                 node_log(n, status, args.note or "")
+            elif blocked and status == "blocked" and not name:
+                node_log(n, "blocked", args.note or "")
             elif args.note:
-                node_log(n, n.get("status") or "pending", args.note)
+                node_log(n, "note" if blocked else n.get("status") or "pending", args.note)
             res.update(state=node_state(g, n), title=n.get("title") or nid)
         graph_edit(gid, fn)
         if res.get("submitted"):
@@ -4302,7 +4554,7 @@ def command_breach(a, command):
             # Use the real CLI parser so project flags, aliases and subcommands agree with the guard.
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                 try:
-                    args = cli_parser().parse_args(argv)
+                    args = parse_cli(argv)
                 except SystemExit:
                     continue
             refusal = agent_command_refusal(args, a.get("name"), PROJECT)
@@ -5345,6 +5597,11 @@ def mcp_tools():
           dict(name=S("Agent name."), qid=S("Question id, such as Q2."), text=S("The answer."),
                later=B("Deliver with the next team call or message, without starting a turn.")), ["name", "qid", "text"],
           lambda a: (cmd_answer, _ns(name=a["name"], qid=a["qid"], raw=a["text"], later=bool(a.get("later"))))),
+        T("team_logs", "lead", "Read the dashboard, runner or scheduler diagnostics. Follow reads new lines for five seconds.",
+          dict(kind=S("Log to read. Defaults to server.", enum=["server", "runner", "dag"]), lines=I("Number of recent lines."),
+               follow=B("Include new lines for a short interval.")), [],
+          lambda a: (cmd_logs, _ns(kind=a.get("kind") or "server", lines=a.get("lines", 20),
+                                   follow=bool(a.get("follow")), wait_seconds=5))),
         T("team_inbox", "lead", "Unread questions, notes and finished turns.", dict(peek=B("true leaves them unread.")), [],
           lambda a: (cmd_inbox, _ns(peek=bool(a.get("peek"))))),
         T("team_wait", "lead", "Wait until an agent asks, notes, or finishes or fails a turn, then return what arrived.",
@@ -5442,7 +5699,7 @@ def cmd_mcp(args):
         rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
         if method == "initialize":
             result = dict(protocolVersion=params.get("protocolVersion") or "2024-11-05", capabilities={"tools": {}},
-                          serverInfo=dict(name="agent-team", version="1.0"),
+                          serverInfo=dict(name="agent-team", version=VERSION),
                           instructions=("You are an agent on a team run by a lead. team_* tools reach the lead and "
                                         "teammates; spec_* tools read and update the project's OpenSpec changes; dag_* "
                                         "tools read and update its work graph." if role == "agent" else
@@ -5472,7 +5729,8 @@ def cmd_mcp(args):
                 try:
                     if missing:
                         raise Fail("missing: " + ", ".join(missing))
-                    resolve_project(a.get("project") if role == "lead" else None)
+                    if name != "team_logs" or a.get("kind") in ("runner", "dag"):
+                        resolve_project(a.get("project") if role == "lead" else None)
                     fn, ns = t["call"](a)
                     handled_delivery = True
                     text, bad = mcp_run(fn, ns, delivery_agent)
@@ -5764,6 +6022,8 @@ def cmd_serve(args):
     CONTROLS = not getattr(args, "read_only", False)
     dist = TOOL_DIR / "ui" / "dist"
     lock = threading.RLock()        # the API switches the current project per call
+    stop = HOME / f"server-{os.getpid()}.stop"
+    reason = "serve loop ended"
 
     def locked_api(path, q):
         with lock:
@@ -5771,6 +6031,18 @@ def cmd_serve(args):
                 return api(path, q)
             except SystemExit:
                 return None
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def service_actions(self):
+            nonlocal reason
+            if stop.exists():
+                reason = "team app --stop"
+                raise KeyboardInterrupt
+
+        def handle_error(self, request, address):
+            diagnostic("server", "request exception", level=logging.ERROR, error=sys.exc_info()[1])
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -5907,14 +6179,17 @@ def cmd_serve(args):
                 if u.path != "/api/act":
                     return self.out(b'{"error":"not found"}', "application/json", 404)
                 if not CONTROLS:
+                    diagnostic("server", "dashboard action refused", reason="read-only")
                     return self.out(b'{"ok":false,"text":"This dashboard was started read-only."}', "application/json", 403)
                 if not self.trusted():
+                    diagnostic("server", "dashboard action refused", reason="untrusted request")
                     return self.out(b'{"ok":false,"text":"refused"}', "application/json", 403)
                 try:
                     req = json.loads(body.decode("utf-8"))
                     pid, action = str(req.get("project") or ""), str(req.get("action") or "")
                 except (ValueError, AttributeError):
                     return self.out(b'{"ok":false,"text":"not JSON"}', "application/json", 400)
+                log_dashboard_action(action, req)
                 with lock:
                     ACTING = "owner"
                     try:
@@ -5927,12 +6202,13 @@ def cmd_serve(args):
                     except SystemExit:
                         text, bad = "that did not work", True
                     except Exception as e:
+                        diagnostic("server", "dashboard action exception", level=logging.ERROR, error=e)
                         text, bad = f"{type(e).__name__}: {e}", True
                     finally:
                         ACTING = None
                 text = re.sub(r"^team: ", "", text or "", flags=re.M)
                 self.out(json.dumps(dict(ok=not bad, text=text)).encode(), "application/json", 400 if bad else 200)
-            except (BrokenPipeError, ConnectionError, OSError):
+            except (BrokenPipeError, ConnectionError):
                 pass
 
         def do_GET(self):
@@ -5957,19 +6233,55 @@ def cmd_serve(args):
                     return self.out(b"The dashboard is not built yet: run `npm install` and `npm run build` in ui/.",
                                     "text/plain", 503)
                 self.out(f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
-            except (BrokenPipeError, ConnectionError, OSError):
+            except (BrokenPipeError, ConnectionError):
                 pass
 
     mimetypes.add_type("text/javascript", ".js")
-    ThreadingHTTPServer.daemon_threads = True
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
-    print(f"team dashboard: http://127.0.0.1:{args.port}  ({'with controls' if CONTROLS else 'read-only'}; Ctrl+C to stop)", flush=True)
-    for p in all_projects():
-        print(f"  {p['name']}: http://127.0.0.1:{args.port}/p/{p['id']}", flush=True)
+    srv = None
+    previous = {}
+
+    def interrupt(signum, frame):
+        nonlocal reason
+        reason = signal.Signals(signum).name
+        raise KeyboardInterrupt
+
     try:
+        srv = Server(("127.0.0.1", args.port), H)
+        port = srv.server_port
+        diagnostic("server", "server start", pid=os.getpid(), port=port, version=VERSION)
+        print(f"team dashboard: http://127.0.0.1:{port}  ({'with controls' if CONTROLS else 'read-only'}; Ctrl+C to stop)", flush=True)
+        for p in all_projects():
+            print(f"  {p['name']}: http://127.0.0.1:{port}/p/{p['id']}", flush=True)
+        if threading.current_thread() == threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous[sig] = signal.signal(sig, interrupt)
         srv.serve_forever()
     except KeyboardInterrupt:
-        pass
+        if reason == "serve loop ended":
+            reason = "KeyboardInterrupt"
+    except Exception as e:
+        reason = type(e).__name__
+        diagnostic("server", "server exception", pid=os.getpid(), port=args.port, level=logging.ERROR, error=e)
+        raise
+    finally:
+        if srv:
+            srv.server_close()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        stop.unlink(missing_ok=True)
+        diagnostic("server", "server shutdown", pid=os.getpid(), reason=reason)
+
+
+def log_dashboard_action(action, req):
+    actions = {"answer", "send", "stop", "note", "spawn", "spec_stage", "spec_assign", "spec_task",
+               "dag_done", "dag_skip", "dag_retry", "dag_brief", "dag_agent", "dag_autopilot",
+               "rule_add", "policy_set", "request_approve", "request_deny"}
+    targets = {}
+    for key in ("project", "agent", "name", "qid", "change", "graph", "node", "request", "id", "group"):
+        value = req.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", value):
+            targets[key] = value
+    diagnostic("server", "dashboard action", action=action if action in actions else "unknown", target=targets)
 
 
 def _dashboard_up(port):
@@ -5995,7 +6307,16 @@ def cmd_app(args):
     if args.stop:
         info = read_json(pidfile) or {}
         if pid_alive(info.get("pid")):
-            kill_tree(info["pid"])
+            stop = HOME / f"server-{info['pid']}.stop"
+            atomic_write(stop, "")
+            for _ in range(20):
+                if not pid_alive(info["pid"]):
+                    break
+                time.sleep(0.15)
+            else:
+                kill_tree(info["pid"])
+                stop.unlink(missing_ok=True)
+                diagnostic("server", "server shutdown requested", pid=info["pid"], reason="forced by team app --stop")
             print("dashboard server stopped")
         else:
             print("no dashboard server started by `team app` is running")
@@ -6015,9 +6336,8 @@ def cmd_app(args):
                 if subprocess.run([npm] + step, cwd=str(ui)).returncode != 0:
                     die("building the dashboard failed; see the output above")
         HOME.mkdir(parents=True, exist_ok=True)
-        log = open(HOME / "server.log", "ab")
         cmd = [sys.executable, str(TOOL_DIR / "team.py"), "serve", "--port", str(port)] + (["--read-only"] if args.read_only else [])
-        kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(HOME))
+        kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(HOME))
         if os.name == "nt":
             try:
                 proc = subprocess.Popen(cmd, creationflags=NO_WINDOW | 0x00000200 | 0x01000000, **kw)
@@ -6031,7 +6351,7 @@ def cmd_app(args):
                 break
             time.sleep(0.25)
         else:
-            die(f"the server did not come up; see {HOME / 'server.log'}")
+            die(f"the server did not come up; see {diagnostic_path('server')}")
         print(f"dashboard server started (stop it with: team app --stop)")
     url = f"http://127.0.0.1:{port}" + (f"/p/{args.project}" if getattr(args, "project", None) else "")
     print(url)
@@ -6179,6 +6499,11 @@ def cli_parser():
     s = sub.add_parser("inbox")
     s.add_argument("--peek", action="store_true")
     s.set_defaults(fn=cmd_inbox)
+    s = sub.add_parser("logs", help="tail the tool's diagnostic logs")
+    s.add_argument("kind", nargs="?", default="server", choices=("server", "runner", "dag"))
+    s.add_argument("-n", "--lines", type=int, default=20)
+    s.add_argument("-f", "--follow", action="store_true")
+    s.set_defaults(fn=cmd_logs, no_project=True, wait_seconds=0)
     s = sub.add_parser("wait")
     s.add_argument("--timeout", type=int, default=3000)
     s.set_defaults(fn=cmd_wait)
@@ -6356,8 +6681,18 @@ def agent_command_refusal(args, name, project):
     return f"team {cmd}" + (f" {action}" if action else "") + " is a lead command"
 
 
+def parse_cli(argv=None):
+    parser = cli_parser()
+    args, rest = parser.parse_known_args(argv)
+    if rest and args.cmd == "dag" and args.action == "reaccept" and all(NAME_RE.fullmatch(x) for x in rest):
+        args.names.extend(rest)
+    elif rest:
+        parser.error("unrecognized arguments: " + " ".join(rest))
+    return args
+
+
 def main():
-    args = cli_parser().parse_args()
+    args = parse_cli()
     name = os.environ.get("TEAM_AGENT")
     if not getattr(args, "no_project", False):
         if name:

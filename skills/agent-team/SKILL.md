@@ -379,7 +379,7 @@ team dag set --accept harness|manual [-g ID]
   quality reviewers must name their gate, package and current build HEAD.
   The block may follow narration or sit in a code fence; the last complete
   block in the report counts. A missing or invalid block waits for the lead.
-  `team dag reaccept [ID...] -g ID` (MCP `dag_reaccept`, lead only) runs the
+  `team dag reaccept -g GRAPH [NODE...]` (MCP `dag_reaccept`, lead only) runs the
   same acceptance again on tasks waiting in review, for example after an
   agent fixed its block or the tool's parser changed: conditions send the
   build back, approvals move the merge on, anything still invalid stays. Set the mode to
@@ -507,6 +507,20 @@ with you and the owner's word.
   ones and for the reviewer.
 
 ## When something goes wrong
+
+### Logs
+
+Use `team logs server -n 30`, `team logs runner -n 30`, or
+`team logs dag -n 30`. Add `-f` to follow new entries. The MCP tool
+`team_logs` can follow for five seconds. The server log is under
+`AGENT_TEAM_HOME/logs/`. Runner and scheduler logs are under the
+project's `logs/` folder. Each keeps three rotated files. Set
+`TEAM_LOG_LEVEL=DEBUG` before starting the tool for more detail.
+
+The scheduler records why ready tasks are waiting. If a runner disappears,
+the next scheduling pass checks for a completed turn before retrying the task.
+An agent can submit a result for its own running or self-blocked task
+during a later turn, including a turn started by an answer.
 
 After two minutes without a command or tool starting or finishing, a reasoning
 item, a non-blank message, or a token usage change, `team list` and
