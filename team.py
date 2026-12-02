@@ -3996,6 +3996,39 @@ def cmd_dag(args):
         loose = [n["id"] for n in g["nodes"].values() if not n.get("agent") and n.get("status") == "pending"]
         after(f"autopilot of {gid} is on" + (f" (no agent named for: {', '.join(loose)}; set one with team dag set NODE --agent NAME)" if loose else ""))
         return
+    if act == "reaccept":
+        # Run harness acceptance again on reports waiting in review, for example after a parser fix or
+        # a build that was accepted by hand: the same rules as at turn end, so nothing is waved through.
+        if os.environ.get("TEAM_AGENT"):
+            die("reaccept is a lead command. Ask the lead.")
+        want = set(args.names or [])
+        done_ = []
+
+        def fn(g):
+            if g.get("accept") != "harness":
+                die(f"graph {gid} does not use --accept harness")
+            for n in g["nodes"].values():
+                if (want and n["id"] not in want) or n.get("status") != "review":
+                    continue
+                res = {}
+                status, note = harness_accept(g, n, n.get("result") or "", res)
+                if status == "review":
+                    done_.append((n["id"], "still review", note))
+                    continue
+                n["status"] = status
+                n["ended"] = n.get("ended") or time.time()
+                node_log(n, status, f"re-accepted by the lead: {note}", by="lead")
+                done_.append((n["id"], status, note + (f"; {res['blocked_build']} blocked" if res.get("blocked_build") else "")))
+            missing = want - set(g["nodes"])
+            if missing:
+                die(f"no task {', '.join(sorted(missing))} in graph {gid}")
+        graph_edit(gid, fn)
+        for nid, status, note in done_:
+            print(f"{nid}: {status} ({note})")
+        if not done_:
+            print("no task in review" + (" among those named" if want else ""))
+        dag_advance(gid)
+        return
     if act == "add":
         nid = one()
         desc = Path(args.file).read_text(encoding="utf-8-sig").strip() if args.file else (args.desc or "")
@@ -5247,6 +5280,12 @@ def mcp_tools():
         T("dag_set_accept", "lead", "Set report acceptance for an existing graph.", dict(
           graph=G, accept=S("Harness reports or the graph's legacy acceptance setting.", enum=["harness", "manual"])), ["accept"],
           lambda a: (cmd_dag, _ns(action="set", graph=g(a), accept=a["accept"]))),
+        T("dag_reaccept", "lead", "Run harness acceptance again on tasks waiting in review (all of them, or the named ones): "
+          "a READY, VERDICT or FACTS report that failed to parse, or a build accepted by hand, goes through the same "
+          "rules as at turn end, so conditions send the build back and approvals move the merge on.", dict(
+          graph=G, nodes=S("Comma-separated task ids; empty for every task in review.")), [],
+          lambda a: (cmd_dag, _ns(action="reaccept", graph=g(a),
+                                  names=[x.strip() for x in (a.get("nodes") or "").split(",") if x.strip()]))),
         T("dag_start", "lead", "Turn a graph's autopilot on: ready tasks are briefed to their agents, and each finished turn "
           "starts what it unblocks.", dict(graph=G), [], lambda a: (cmd_dag, _ns(action="start", graph=g(a)))),
         T("dag_pause", "lead", "Turn autopilot off: running tasks finish, nothing new starts.", dict(graph=G), [],

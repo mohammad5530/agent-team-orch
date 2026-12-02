@@ -378,7 +378,11 @@ team dag set --accept harness|manual [-g ID]
   Builders use the READY header with their full HEAD. Fidelity and
   quality reviewers must name their gate, package and current build HEAD.
   The block may follow narration or sit in a code fence; the last complete
-  block in the report counts. A missing or invalid block waits for the lead. Set the mode to
+  block in the report counts. A missing or invalid block waits for the lead.
+  `team dag reaccept [ID...] -g ID` (MCP `dag_reaccept`, lead only) runs the
+  same acceptance again on tasks waiting in review, for example after an
+  agent fixed its block or the tool's parser changed: conditions send the
+  build back, approvals move the merge on, anything still invalid stays. Set the mode to
   `manual` to restore the graph's `auto_accept` behavior.
 - On conditions, the builder receives the verdict and reports a new
   READY from the same branch. Each gate with a prior verdict reviews the
