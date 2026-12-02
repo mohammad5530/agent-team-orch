@@ -954,6 +954,8 @@ def codex_cmd(a, last_path, images=()):
     for m in mcp_servers_in_codex_config():
         if m not in (a.get("mcp") or []) and not (own and m == "team"):
             cfg += ["-c", f"mcp_servers.{m}.enabled=false"]
+        elif mcp_tool_names(a, m):   # the agent's allow-list narrows the server's tools further
+            cfg += ["-c", f"mcp_servers.{m}.enabled_tools=[" + ",".join(json.dumps(t) for t in mcp_tool_names(a, m)) + "]"]
     if own:                          # JSON strings are valid TOML strings
         q = json.dumps
         cfg += ["-c", f"mcp_servers.team.command={q(own['command'])}",
@@ -1030,6 +1032,11 @@ def agy_read_rule():
     return rf"command(regex:(?i)^\s*{one}(?:\s*[;|]\s*{one})*\s*$)"
 
 
+def mcp_tool_names(a, server):
+    """The tools an agent may call on one MCP server (`team set NAME --mcp-tool SERVER/TOOL`); empty means all."""
+    return [t.split("/", 1)[1] for t in a.get("mcp_tools") or [] if t.startswith(server + "/")]
+
+
 def antigravity_cmd(a):
     """Headless Antigravity CLI: one prompt as a JSON line on stdin, events as JSON lines on stdout."""
     exe = os.environ.get("TEAM_AGY_BIN") or shutil.which("agy") or shutil.which("antigravity")
@@ -1048,7 +1055,9 @@ def antigravity_cmd(a):
     # below does not happen.
     allow, deny = ["mcp(team/*)", "command(team)", f"read_file({artifacts_dir()})"], []
     allow += [f"read_file({d})" for d in a.get("read_dirs") or []]     # read, never write: deny rules below still apply
-    allow += [f"mcp({m}/*)" for m in a.get("mcp") or []]               # the agent's own MCP servers, as --mcp gives Codex
+    for m in a.get("mcp") or []:     # the agent's own MCP servers, as --mcp gives Codex
+        only = mcp_tool_names(a, m)  # with an allow-list (--mcp-tool), only those tools: headless refuses the rest
+        allow += [f"mcp({m}/{t})" for t in only] if only else [f"mcp({m}/*)"]
     if a["sandbox"] == "read-only":
         allow.append(agy_read_rule())
         deny.append("write_file(*)")
@@ -2296,6 +2305,18 @@ def cmd_set(args):
             die(f"no such directory: {p}")
         if str(p) not in a.setdefault("read_dirs", []):
             a["read_dirs"].append(str(p))
+    for m in getattr(args, "mcp", None) or []:
+        # An MCP server the agent may use, as --mcp at spawn (Codex: from its config; Antigravity: its mcp_config.json).
+        if m not in a.setdefault("mcp", []):
+            a["mcp"].append(m)
+    if getattr(args, "no_mcp_tools", False):
+        a.pop("mcp_tools", None)
+    for t in getattr(args, "mcp_tool", None) or []:
+        # Narrow a server to named tools, for example read-only GitLab tools. Both backends enforce it.
+        if "/" not in t or not t.split("/", 1)[1]:
+            die(f"--mcp-tool takes SERVER/TOOL, not {t!r}")
+        if t not in a.setdefault("mcp_tools", []):
+            a["mcp_tools"].append(t)
     for d in getattr(args, "add_dir", None) or []:
         # Extra writable folders, as at spawn. A worktree's shared git folder lives outside the worktree,
         # so an agent that must commit in a worktree needs it here (Codex blocks it otherwise).
@@ -2310,7 +2331,8 @@ def cmd_set(args):
             dict(ts=time.time(), model_from=was[0], model_to=now[0], effort_from=was[1], effort_to=now[1]))
     save_agent(a)
     print(json.dumps({k: a.get(k) for k in ("name", "role", "group", "backend", "model", "effort", "sandbox",
-                                           "network", "cwd", "turn_timeout", "read_dirs")}, indent=2))
+                                           "network", "cwd", "turn_timeout", "read_dirs", "mcp", "mcp_tools")},
+                     indent=2))
     if active_turn(args.name):
         print("(a turn is running: the change applies from the next turn)")
 
@@ -6133,6 +6155,10 @@ def cli_parser():
     s.add_argument("--no-read-dirs", action="store_true", help="remove every read-only folder")
     s.add_argument("--add-dir", action="append", metavar="DIR",
                    help="an extra writable folder (repeatable), for example a worktree's shared git folder so the agent can commit")
+    s.add_argument("--mcp", action="append", metavar="NAME", help="let the agent use this MCP server (repeatable)")
+    s.add_argument("--mcp-tool", action="append", metavar="SERVER/TOOL",
+                   help="allow only these tools of a server (repeatable), for example gitlab/gitlab_get_commit for read-only use")
+    s.add_argument("--no-mcp-tools", action="store_true", help="remove every tool allow-list")
     s.set_defaults(fn=cmd_set)
     s = sub.add_parser("memory")
     s.add_argument("name")

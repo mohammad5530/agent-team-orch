@@ -197,7 +197,7 @@ chat).
 | `--sandbox workspace-write` (default) | May write in its folder, its state folder and `--add-dir` folders. Codex also blocks `.git`, so the agent cannot commit: you review and commit. Under Claude and Antigravity this is accept-edits plus any shell command |
 | `--sandbox danger-full-access` | No limits. Needed for editors, device builds, GUI tools. Ask the owner first |
 | `--network` | Network inside the Codex sandbox (off by default) |
-| `--mcp NAME` | Keep one MCP server from the owner's Codex config. All are off by default, because they may reach production systems |
+| `--mcp NAME` | Keep one MCP server from the owner's Codex config (Antigravity: from its `mcp_config.json`). All are off by default, because they may reach production systems. Add one later with `team set NAME --mcp NAME`. To allow only some of a server's tools, for example read-only GitLab, add `team set NAME --mcp-tool SERVER/TOOL` once per tool (`--no-mcp-tools` clears the list): Codex gets them as the server's `enabled_tools`, and Antigravity as one permission rule per tool, so a headless run refuses every other tool |
 | `--model`, `--effort` | Fit the model to the task: the strongest only for hard work, a cheaper one for routine and bulk work. Never leave it to the CLI's own default. Project defaults: `team project set ID --default-model M --default-claude-model M --default-antigravity-model M --default-effort E` |
 | `--worktree [BRANCH]` | Its own git worktree of the project (branch `team/NAME` unless named), outside the repository |
 | `--cwd DIR`, `--add-dir DIR` | Another working folder; extra writable folders |
