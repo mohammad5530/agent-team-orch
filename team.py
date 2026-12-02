@@ -327,12 +327,12 @@ def set_scheduling_options(project, creates_agents=None, group_caps=None):
     if group_caps:
         caps = project.setdefault("group_caps", {})
         for name, cap in group_caps.items():
-            if not NAME_RE.fullmatch(name) or type(cap) is not int or cap < 0:
-                die("group caps use NAME=N, where NAME is a group and N is a non-negative integer")
-            if cap:
-                caps[name] = cap
-            else:
+            if cap is None or cap == "off":          # remove the cap
                 caps.pop(name, None)
+                continue
+            if not NAME_RE.fullmatch(name) or type(cap) is not int or cap < 0:
+                die("group caps use NAME=N or NAME=off, where NAME is a group and N is a non-negative integer")
+            caps[name] = cap                         # 0 holds the group: none of its turns start
 
 
 def scheduling_options(project):
@@ -413,8 +413,11 @@ def cmd_project(args):
         caps = {}
         for entry in args.group_cap or []:
             name, _, number = entry.partition("=")
+            if number == "off":
+                caps[name] = "off"
+                continue
             if not re.fullmatch(r"[0-9]+", number):
-                die("group caps use NAME=N, where N is a non-negative integer")
+                die("group caps use NAME=N (0 holds the group) or NAME=off (no cap)")
             caps[name] = int(number)
         path = PROJECTS / PROJECT / "project.json"
         with locked(path):
@@ -1156,7 +1159,7 @@ def reserve_turn(name, slot):
                 groups.append(reservation.get("group") or "")
             elif active_turn(other):
                 groups.append(a.get("group") or "")
-        if len(groups) >= total_cap or (group_cap and groups.count(group) >= group_cap):
+        if len(groups) >= total_cap or (group_cap is not None and groups.count(group) >= group_cap):
             return False
         atomic_write(slot, json.dumps(dict(runner=os.getpid(), group=group)))
         return True
@@ -5212,7 +5215,7 @@ def mcp_tools():
         # ---- the lead running the team
         T("team_project_scheduling", "lead", "Show or change the project's autopilot agent creation and group turn caps.",
           dict(autopilot_creates_agents=B("Whether autopilot may create missing agents."),
-               group_caps={"type": "object", "description": "Group names mapped to caps. Zero removes a cap.",
+               group_caps={"type": "object", "description": "Group names mapped to caps. 0 holds the group (no turn starts); \"off\" removes the cap.",
                            "additionalProperties": {"type": "integer", "minimum": 0}}), [],
           lambda a: (cmd_project_scheduling, _ns(creates_agents=a.get("autopilot_creates_agents"), group_caps=a.get("group_caps")))),
         T("team_guide", "lead", "How to lead a team with these tools: the loop, briefs, specs, work graphs, artifacts, the "

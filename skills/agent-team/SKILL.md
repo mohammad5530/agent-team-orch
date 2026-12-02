@@ -494,7 +494,7 @@ with you and the owner's word.
 - Raise `max_running` only as far as you can check the results.
 - Set group turn caps with `team project set ID --group-cap build=3 --group-cap review=4`.
   Runners wait for both a project slot and a group slot. `team status`
-  shows running counts against each cap. Use `--group-cap NAME=0` to remove one.
+  shows running counts against each cap. Use `--group-cap NAME=0` to hold a group (no new turn starts, for example while an exclusive lane runs) and `--group-cap NAME=off` to remove a cap.
 - Cap the spend and the hangs: `team project set ID --token-budget N`
   stops new turns once the project has used N tokens (0 lifts it);
   `--turn-timeout MIN` stops a turn that runs too long.
