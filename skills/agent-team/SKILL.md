@@ -82,7 +82,10 @@ owner may have acted, since you last looked.
 
 3. **Handle what arrived.**
    - A question: `team answer server-1 Q2 "..."`. The agent may still be
-     working; the answer is delivered when its turn ends, or resumes it.
+     working and can receive the answer in its next team command or tool
+     result. Use `team answer server-1 Q2 "..." --later` or
+     `team_answer` with `later: true` to record an answer without starting
+     a turn. It will also ride along with the next message that starts a turn.
    - A finished turn: the report is printed. **A report is not proof.**
      Run the check it names, read the diff, open the output. Then
      `team send server-1 "next piece, or the fix list"` (same thread, full
@@ -215,8 +218,9 @@ chat).
   the teammate. You see it in your inbox, but it does not wake you. Say in
   the brief who an agent may need. Each agent may send 30 such messages an hour.
 - Inside a turn an agent has `team ask`, `note`, `remember`, `tell`,
-  `agents`, `whoami`, and the `spec`, `dag` and `artifact` commands, as
-  shell commands and as MCP tools. It ends each turn with a report under
+  `agents`, `whoami`, and the agent actions for `spec`, `dag` and
+  `artifact`. It can read its own transcripts, last report and memory.
+  `team inbox` and `team status` belong to the lead. It ends each turn with a report under
   fixed headings: Done, Changed files, How to see or check it, Not
   finished or not verified, Questions and decisions.
 
@@ -429,6 +433,9 @@ with you and the owner's word.
   `spec_show`, `spec_update`, `spec_task`, `dag_show`, `dag_update_node` ...). An agent
   whose CLI does not list them (some Claude Code builds do not load MCP
   tools in headless mode) uses the shell commands; both do the same.
+  Use `team_ask` with `wait_seconds` (up to 120), or `team ask --wait 120`,
+  when the rest of the turn depends on the answer. Otherwise carry on and
+  look for the answer in a later team result.
 
 ## Running a large team
 
@@ -491,8 +498,9 @@ or run `team reset NAME` before resending if the thread has grown very large.
 
 ## Good to know
 
-- A message sent while a turn is running is queued and delivered when
-  that turn ends. To interrupt, `team stop NAME`, then `team send`.
+- A plain lead message sent during a turn is delivered at the next team call
+  or when the turn ends. Messages carrying graph tasks or attachments follow
+  the normal queue. To interrupt, use `team stop NAME`, then `team send`.
 - State lives in `~/.agent-team` (or `AGENT_TEAM_HOME`), outside every
   repository: worktrees and branch switches do not touch it.
 - Codex reasoning summaries appear only if the model provider returns

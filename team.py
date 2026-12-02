@@ -21,7 +21,7 @@ Lead commands
   team send NAME (--file F | TEXT | -)         next message (queued if a turn is running);
                                                takes --context, --context-from and --image too
   team model NAME MODEL [--effort E]           switch an agent's model; it keeps its thread
-  team answer NAME QID (--file F | TEXT | -)   answer a question the agent asked
+  team answer NAME QID (--file F | TEXT | -) [--later]
   team rules NAME|--group G [--add TEXT | --file F | --clear]   rules for one agent or one group
   team limit NAME [--allow-path P] [--deny-path P] [--deny-command C] [--token-budget N]
                   [--max-turns N] [--on-breach flag|stop] [--clear]   what the tool holds it to
@@ -187,9 +187,10 @@ def write_same_newlines(path, text, atomic=False):
 class locked:
     """A short lock across processes around one read-change-write of a state file."""
 
-    def __init__(self, path, stale_after=20):
+    def __init__(self, path, stale_after=20, retry_permission=True):
         self.lock = path.with_name(path.name + ".lock")
         self.stale_after = stale_after
+        self.retry_permission = retry_permission
 
     def __enter__(self):
         self.lock.parent.mkdir(parents=True, exist_ok=True)
@@ -198,7 +199,9 @@ class locked:
             try:
                 os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
                 return self
-            except (FileExistsError, PermissionError):
+            except (FileExistsError, PermissionError) as e:
+                if isinstance(e, PermissionError) and not self.retry_permission:
+                    raise
                 try:                 # left behind by a process that died
                     if time.time() - self.lock.stat().st_mtime > self.stale_after:
                         self.lock.unlink()
@@ -549,6 +552,90 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
 CONTEXT_CAP = 60000
 
 
+def delivery_lock(name):
+    return locked(agent_dir(name) / "delivery", retry_permission=False)
+
+
+def waiting_answers(name):
+    for path in sorted((agent_dir(name) / "answers").glob("Q*.json")):
+        if re.fullmatch(r"Q[0-9]+", path.stem) and not path.with_suffix(".consumed").exists():
+            answer = read_json(path)
+            if answer:
+                yield path, answer
+
+
+def archive_message(path, prefix):
+    done = path.parent / "done"
+    done.mkdir(exist_ok=True)
+    os.replace(path, done / f"{prefix}-{path.name}")
+
+
+def plain_lead_message(msg, turn):
+    return (msg.keys() == {"sender", "ts", "text"} and msg["sender"] == "lead"
+            and msg["ts"] >= turn["started"])
+
+
+def midturn_messages(name, turn):
+    for path, answer in waiting_answers(name):
+        yield path, answer["ts"], f"Answer from the lead to {path.stem}: {answer['text']}"
+    for path in pending(name):
+        msg = read_json(path) or {}
+        if plain_lead_message(msg, turn):
+            yield path, msg["ts"], f"Message from the lead: {msg['text']}"
+
+
+def mark_delivered(path):
+    if path.parent.name == "answers":
+        atomic_write(path.with_suffix(".consumed"), stamp())
+    else:
+        archive_message(path, "delivered")
+
+
+def acknowledge(path, ts, turn):
+    try:
+        mark_delivered(path)
+    except PermissionError:
+        # A read-only shell passes its acknowledgement through the runner's stdout markers.
+        print_marker("delivered", folder=path.parent.name, file=path.name, ts=ts, turn=turn["turn"])
+
+
+def print_agent_delivery(name, skip_answer=None):
+    if not name or not active_turn(name):
+        return
+
+    def deliver():
+        turn = active_turn(name)
+        if turn:
+            for path, ts, text in midturn_messages(name, turn):
+                if (path, ts) == skip_answer:
+                    continue
+                acknowledge(path, ts, turn)
+                print(f"\n{text}")
+
+    try:
+        with delivery_lock(name):
+            deliver()
+    except PermissionError:
+        deliver()
+
+
+def record_delivery_marker(name, data):
+    folder, filename = data.get("folder"), data.get("file")
+    patterns = {"answers": r"Q[0-9]+\.json", "queue": r"[0-9]+\.json"}
+    if not isinstance(folder, str) or folder not in patterns or not isinstance(filename, str):
+        return
+    if not re.fullmatch(patterns[folder], filename):
+        return
+    turn = active_turn(name)
+    if not turn or data.get("turn") != turn["turn"]:
+        return
+    path = agent_dir(name) / folder / filename
+    with delivery_lock(name):
+        msg = read_json(path) or {}
+        if msg and msg.get("ts") == data.get("ts") and (folder == "answers" or plain_lead_message(msg, turn)):
+            mark_delivered(path)
+
+
 def gather_context(args):
     """--context FILE and --context-from AGENT[:N] as [{label, text}]."""
     out = []
@@ -666,8 +753,8 @@ Run these in your shell (the `team` command is on your PATH; if it is not
 found, call "{shim}" instead):
 
   team ask "your question"      Records a question for the lead and prints its id (Q1, Q2 ...).
-                                Carry on with whatever does not depend on the answer. The
-                                answer arrives as a later message in this thread.
+                                Use --wait 120 if the rest of this turn needs the answer.
+                                Otherwise carry on and look for the answer in a later team result.
   team note "one line"          A progress note, a blocker, or a problem you found in
                                 somebody else's work. Does not interrupt you.
   team remember "a fact"        Saves a durable fact to your memory file. Use it for things
@@ -996,6 +1083,13 @@ def running_count(exclude):
 MARK_RE = re.compile(r"@@TEAM:([A-Za-z0-9+/=]+)@@")
 
 
+def print_marker(kind, **data):
+    import base64
+    import uuid
+    payload = dict(kind=kind, id=uuid.uuid4().hex, data=data)
+    print("@@TEAM:" + base64.b64encode(json.dumps(payload).encode()).decode() + "@@")
+
+
 def agent_emit(name, kind, **data):
     """An agent-side event. A read-only sandbox cannot write the file, so the
     event is printed as a marker instead and the agent's runner, which reads
@@ -1003,10 +1097,7 @@ def agent_emit(name, kind, **data):
     try:
         return emit(name, kind, **data)
     except OSError:
-        import base64
-        import uuid
-        payload = dict(kind=kind, id=uuid.uuid4().hex, data=data)
-        print("@@TEAM:" + base64.b64encode(json.dumps(payload).encode()).decode() + "@@")
+        print_marker(kind, **data)
         return None
 
 
@@ -1024,6 +1115,8 @@ def take_markers(name, line, seen):
         if p["kind"] == "remember":
             with open(agent_dir(name) / "memory.md", "a", encoding="utf-8") as f:
                 f.write(f"- {p['data'].get('text', '')} ({stamp()[:10]})\n")
+        elif p["kind"] == "delivered":
+            record_delivery_marker(name, p["data"])
         else:
             emit(name, p["kind"], **p["data"])
 
@@ -1048,7 +1141,7 @@ def deliver_tells(name):
             pass
 
 
-def run_turn(name, files, msgs):
+def run_turn(name, files, msgs, answer_receipts=()):
     a = load_agent(name)
     adir = agent_dir(name)
     backend = a.get("backend", "codex")
@@ -1140,8 +1233,6 @@ def run_turn(name, files, msgs):
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf,
                                     cwd=a["cwd"], env=env, creationflags=NO_WINDOW,
                                     start_new_session=os.name != "nt")
-            atomic_write(adir / "turn.active", json.dumps(
-                dict(turn=n, started=started, pid=proc.pid, runner=os.getpid())))
             limit = float(a.get("turn_timeout") or project_info().get("turn_timeout") or 0)    # minutes
 
             def watchdog():             # a turn that hangs must not hold its place in the queue for ever
@@ -1152,6 +1243,13 @@ def run_turn(name, files, msgs):
                 threading.Thread(target=watchdog, daemon=True).start()
             proc.stdin.write(payload.encode("utf-8"))
             proc.stdin.close()
+            if answer_receipts:
+                with delivery_lock(name):
+                    for path, ts in answer_receipts:
+                        if (read_json(path) or {}).get("ts") == ts:
+                            mark_delivered(path)
+            atomic_write(adir / "turn.active", json.dumps(
+                dict(turn=n, started=started, pid=proc.pid, runner=os.getpid())))
             with open(base.with_suffix(".events.jsonl"), "a", encoding="utf-8") as evf:
                 for raw in proc.stdout:
                     line = raw.decode("utf-8", "replace").strip()
@@ -1165,7 +1263,7 @@ def run_turn(name, files, msgs):
                     evf.flush()
                     if "@@TEAM:" in line:
                         take_markers(name, line, seen_marks)
-                    for c in event_commands(backend, ev) if lim.get("deny_commands") else ():
+                    for c in event_commands(backend, ev):
                         why = command_breach(a, c)
                         if why:
                             breaches.append(dict(kind="command", what=c[:400], why=why))
@@ -1253,6 +1351,29 @@ def run_turn(name, files, msgs):
     return status
 
 
+def next_turn_messages(name):
+    """A queued message starts a turn. Any deferred answers ride along in that turn."""
+    files, msgs, receipts = [], [], []
+    with delivery_lock(name):
+        answers = agent_dir(name) / "answers"
+        for f in pending(name):
+            m = read_json(f)
+            if not m:
+                continue
+            if m.get("qid") and (answers / f"{m['qid']}.consumed").exists():
+                archive_message(f, "consumed")
+                continue
+            files.append(f)
+            msgs.append(m)
+        if msgs:
+            queued = {m.get("qid") for m in msgs}
+            for path, answer in waiting_answers(name):
+                if path.stem not in queued:
+                    msgs.append(dict(answer, qid=path.stem, sender="lead"))
+                receipts.append((path, answer["ts"]))
+    return files, msgs, receipts
+
+
 def cmd_run(args):
     name = args.name
     adir = agent_dir(name)
@@ -1278,25 +1399,14 @@ def cmd_run(args):
     try:
         (adir / "stop.flag").unlink(missing_ok=True)
         while True:
-            files, msgs = [], []
-            for f in pending(name):
-                m = read_json(f)
-                if not m:
-                    continue
-                if m.get("qid") and (adir / "answers" / f"{m['qid']}.consumed").exists():
-                    done = adir / "queue" / "done"       # already read with ask --wait
-                    done.mkdir(exist_ok=True)
-                    os.replace(f, done / f"consumed-{f.name}")
-                    continue
-                files.append(f)
-                msgs.append(m)
+            files, msgs, receipts = next_turn_messages(name)
             if not msgs:
                 break
             cap = int(os.environ.get("TEAM_MAX_RUNNING") or
                       project_info().get("max_running", DEFAULT_MAX_RUNNING))
             while running_count(name) >= cap and not (adir / "stop.flag").exists():
                 time.sleep(5)
-            if run_turn(name, files, msgs) != "ok":
+            if run_turn(name, files, msgs, receipts) != "ok":
                 break                # leave later messages queued; the lead decides
     finally:
         try:
@@ -1404,11 +1514,13 @@ def cmd_spawn(args):
 def cmd_send(args):
     load_agent(args.name)
     arts = gather_artifacts(getattr(args, "artifact", None))
-    enqueue(args.name, text_arg(args), context=gather_context(args), images=gather_images(args), artifacts=arts)
+    context, images = gather_context(args), gather_images(args)
+    enqueue(args.name, text_arg(args), context=context, images=images, artifacts=arts)
     start_runner(args.name)
     t = active_turn(args.name)
+    delivery = "delivered at its next team call or when it ends" if not (arts or context or images) else "delivered when it ends"
     print(f"queued for {args.name}" + (f" with artifact(s) {', '.join(arts)}" if arts else "")
-          + (f" (turn {t['turn']} is running; delivered when it ends)" if t else ""))
+          + (f" (turn {t['turn']} is running; {delivery})" if t else ""))
 
 
 def cmd_broadcast(args):
@@ -1430,9 +1542,19 @@ def cmd_answer(args):
     if qid not in questions(name):
         die(f"{name} has no question {qid} (open: {', '.join(sorted(open_questions(name))) or 'none'})")
     text = text_arg(args)
-    atomic_write(agent_dir(name) / "answers" / f"{qid}.json",
-                 json.dumps(dict(qid=qid, text=text, ts=time.time()), indent=2))
-    enqueue(name, text, qid=qid)
+    answer = agent_dir(name) / "answers" / f"{qid}.json"
+    later = getattr(args, "later", False)
+    with delivery_lock(name):
+        for f in pending(name):
+            if (read_json(f) or {}).get("qid") == qid:
+                archive_message(f, "superseded")
+        atomic_write(answer, json.dumps(dict(qid=qid, text=text, ts=time.time()), indent=2))
+        answer.with_suffix(".consumed").unlink(missing_ok=True)
+        if not later:
+            enqueue(name, text, qid=qid)
+    if later:
+        print(f"answer to {qid} recorded for {name} without waking it")
+        return
     start_runner(name)
     print(f"answer to {qid} sent to {name}")
 
@@ -2097,18 +2219,35 @@ def cmd_ask(args):
     text = text_arg(args)
     qid = f"Q{len(questions(name)) + 1}"
     agent_emit(name, "question", qid=qid, text=text)
-    print(f"{qid} recorded. The lead will answer in this thread; carry on with work that does not depend on it.")
-    if args.wait:
+    print(f"{qid} recorded. The answer can arrive in a later team result or message.")
+    if args.wait > 0:
         ans = agent_dir(name) / "answers" / f"{qid}.json"
-        deadline = time.time() + args.wait
-        while time.time() < deadline:
+        wait = min(args.wait, 120)
+        deadline = time.monotonic() + wait
+
+        def take_answer():
             a = read_json(ans)
-            if a:
-                (ans.parent / f"{qid}.consumed").write_text(stamp(), encoding="utf-8")
-                print(f"\nAnswer to {qid}:\n{a['text']}")
+            if a and not ans.with_suffix(".consumed").exists():
+                turn = active_turn(name)
+                if turn:
+                    acknowledge(ans, a["ts"], turn)
+                else:
+                    mark_delivered(ans)
+                args.delivered_answer = ans, a["ts"]
+                print(f"\nAnswer from the lead to {qid}: {a['text']}")
+                return True
+            return False
+
+        while time.monotonic() < deadline:
+            try:
+                with delivery_lock(name):
+                    received = take_answer()
+            except PermissionError:
+                received = take_answer()
+            if received:
                 return
             time.sleep(1)
-        print(f"No answer within {args.wait}s; it will arrive as a later message.")
+        print(f"No answer within {wait}s. It can arrive in a later team result or message.")
 
 
 def cmd_note(args):
@@ -3551,12 +3690,82 @@ def path_breach(a, path):
 
 def command_breach(a, command):
     """Why an agent must not have run this command, or None."""
-    c = " ".join(str(command).split()).lower()
+    command = str(command)
+    c = " ".join(command.split()).lower()
     for d in (a.get("limits") or {}).get("deny_commands") or []:
         want = " ".join(d.split()).lower()
         if want and re.search(r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])", c):
             return f"it must not run `{d}`"
+    if re.search(r"\bteam\b", command, re.I):
+        import contextlib
+        import io
+        for argv in shell_team_calls(command):
+            # Use the real CLI parser so project flags, aliases and subcommands agree with the guard.
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    args = cli_parser().parse_args(argv)
+                except SystemExit:
+                    continue
+            refusal = agent_command_refusal(args, a.get("name"), PROJECT)
+            if refusal:
+                return refusal + ". Ask the lead."
     return None
+
+
+SHELL_WORD_RE = re.compile(r'''"(?:\\["\\]|[^"])*"|'(?:''|[^'])*'|[^\s;|&(){}"']+|[;\n|&(){}]+''')
+
+
+def shell_team_calls(command, depth=0):
+    """Recognize literal team invocations as command words, including common shell wrappers."""
+    words = []
+    for token in SHELL_WORD_RE.findall(command) + [";"]:
+        if re.fullmatch(r"[;\n|&(){}]+", token):
+            if words:
+                yield from team_call_words(words, depth)
+                words = []
+        else:
+            words.append(token)
+
+
+def team_call_words(words, depth):
+    def value(word):
+        return word[1:-1] if word.startswith(("'", '"')) else word
+
+    def executable(word):
+        return re.split(r"[/\\]", value(word))[-1].lower()
+
+    if executable(words[0]) in ("exec", "command", "call"):
+        words = words[1:]
+    if words and executable(words[0]) in ("env", "env.exe"):
+        words = words[1:]
+        while words and words[0].startswith("-"):
+            option = words.pop(0)
+            if option in ("-u", "--unset") and words:
+                words.pop(0)
+    while words and re.match(r"^\w+=", words[0]):
+        words = words[1:]
+    if not words:
+        return
+    exe, rest = executable(words[0]), words[1:]
+    if re.fullmatch(r"(?:py|python(?:\d+(?:\.\d+)?)?)(?:\.exe)?", exe):
+        while rest and rest[0].startswith("-"):
+            option = rest.pop(0)
+            if option in ("-c", "-m"):
+                return
+            if option in ("-W", "-X") and rest:
+                rest.pop(0)
+        if rest and executable(rest[0]) == "team.py":
+            yield [value(w) for w in rest[1:]]
+    elif exe in ("team", "team.cmd", "team.py"):
+        yield [value(w) for w in rest]
+    elif depth < 4 and exe.removesuffix(".exe") in ("pwsh", "powershell", "cmd", "sh", "bash", "zsh"):
+        for i, word in enumerate(rest):
+            if word.lower() in ("-c", "-lc", "-command", "/c", "/k") and i + 1 < len(rest):
+                script = rest[i + 1:]
+                if len(script) == 1:
+                    script = [value(script[0])]
+                yield from shell_team_calls(" ".join(script), depth + 1)
+                break
 
 
 def event_commands(backend, ev):
@@ -4376,8 +4585,9 @@ def mcp_tools():
 
     return [
         # ---- an agent talking to the lead and to teammates
-        T("team_ask", "agent", "Ask the lead a question you cannot settle from the files. Returns the question id; the answer "
-          "arrives as a later message in your thread. Carry on with what does not depend on it.",
+        T("team_ask", "agent", "Ask the lead a question you cannot settle from the files. Returns the question id. "
+          "Use wait_seconds (up to 120) if the rest of the turn needs the answer. Otherwise carry on; "
+          "the answer can arrive in a later team tool result.",
           dict(text=S("The question."), wait_seconds=I("Wait up to this long (max 120) for the answer before returning.")), ["text"],
           lambda a: (cmd_ask, _ns(raw=a["text"], wait=max(0, min(int(a.get("wait_seconds") or 0), 120))))),
         T("team_note", "agent", "Send the lead a short progress note, a blocker, or a problem found in somebody else's work.",
@@ -4499,7 +4709,7 @@ def mcp_tools():
           lambda a: (cmd_policy, _ns(network=None))),
         T("team_requests", "lead", "Requests waiting for the owner's decision, and what the owner decided.", {}, [],
           lambda a: (cmd_requests, _ns(action="list"))),
-        T("team_send", "lead", "Send an agent its next message (queued if a turn is running).",
+        T("team_send", "lead", "Send a message. During a turn, a plain message arrives at the next team call or when the turn ends.",
           dict(name=S("Agent name."), text=S("The message."),
                artifacts=A("Artifacts to hand over with it: ids, or paths of files or folders.")), ["name", "text"],
           lambda a: (cmd_send, _ns(name=a["name"], raw=a["text"], artifact=a.get("artifacts")))),
@@ -4512,9 +4722,10 @@ def mcp_tools():
         T("team_broadcast", "lead", "Send the same message to every agent, or to one group.",
           dict(text=S("The message."), group=S("Only this group.")), ["text"],
           lambda a: (cmd_broadcast, _ns(raw=a["text"], group=a.get("group")))),
-        T("team_answer", "lead", "Answer a question an agent asked.",
-          dict(name=S("Agent name."), qid=S("Question id, such as Q2."), text=S("The answer.")), ["name", "qid", "text"],
-          lambda a: (cmd_answer, _ns(name=a["name"], qid=a["qid"], raw=a["text"]))),
+        T("team_answer", "lead", "Answer a question an agent asked. Use later to record an answer without waking the agent.",
+          dict(name=S("Agent name."), qid=S("Question id, such as Q2."), text=S("The answer."),
+               later=B("Deliver with the next team call or message, without starting a turn.")), ["name", "qid", "text"],
+          lambda a: (cmd_answer, _ns(name=a["name"], qid=a["qid"], raw=a["text"], later=bool(a.get("later"))))),
         T("team_inbox", "lead", "Unread questions, notes and finished turns.", dict(peek=B("true leaves them unread.")), [],
           lambda a: (cmd_inbox, _ns(peek=bool(a.get("peek"))))),
         T("team_wait", "lead", "Wait until an agent asks, notes, or finishes or fails a turn, then return what arrived.",
@@ -4538,14 +4749,18 @@ def _dag_create_tool(ns):
         cmd_dag(_ns(action="start", graph=ns.graph))
 
 
-def mcp_run(fn, ns):
+def mcp_run(fn, ns, delivery_agent=None):
     """Run a command as a tool call: what it printed is the result."""
     import contextlib
     import io
     out, err, bad = io.StringIO(), io.StringIO(), False
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            fn(ns)
+            try:
+                fn(ns)
+            finally:
+                if delivery_agent:
+                    print_agent_delivery(delivery_agent, getattr(ns, "delivered_answer", None))
     except Fail:
         bad = True
     except SystemExit:               # `wait` and `validate` say how it went in their exit code
@@ -4623,6 +4838,8 @@ def cmd_mcp(args):
         elif method == "tools/call":
             name = params.get("name")
             t, a = tools.get(name), params.get("arguments") or {}
+            delivery_agent = os.environ["TEAM_AGENT"] if role == "agent" else None
+            handled_delivery = False
             if not t:
                 message = f"no tool named {name!r}"
                 if role == "agent" and name in SPEC_CLOSE_TOOLS:
@@ -4634,12 +4851,23 @@ def cmd_mcp(args):
                     if missing:
                         raise Fail("missing: " + ", ".join(missing))
                     resolve_project(a.get("project") if role == "lead" else None)
-                    text, bad = mcp_run(*t["call"](a))
+                    fn, ns = t["call"](a)
+                    handled_delivery = True
+                    text, bad = mcp_run(fn, ns, delivery_agent)
                 except Fail as e:
                     text, bad = e.msg, True
                 except Exception as e:
                     text, bad = f"{type(e).__name__}: {e}", True
                 result = {"content": [{"type": "text", "text": text}], "isError": bad}
+            if delivery_agent and not handled_delivery:
+                try:
+                    resolve_project(None)
+                except Fail:
+                    pass
+                else:
+                    delivery, bad = mcp_run(print_agent_delivery, delivery_agent)
+                    if delivery != "ok" and not bad:
+                        result["content"][0]["text"] += "\n\n" + delivery
         elif method == "resources/list":
             result = {"resources": []}
         elif method == "resources/templates/list":
@@ -5185,7 +5413,8 @@ def cmd_app(args):
 
 # -------------------------------------------------------------------- main
 
-def main():
+@lru_cache(maxsize=1)
+def cli_parser():
     p = argparse.ArgumentParser(prog="team", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-p", "--project", help="project id")
@@ -5303,6 +5532,7 @@ def main():
     s.add_argument("qid")
     s.add_argument("text", nargs="*")
     s.add_argument("--file")
+    s.add_argument("--later", action="store_true", help="record the answer without waking the agent")
     s.set_defaults(fn=cmd_answer)
 
     s = sub.add_parser("list")
@@ -5437,10 +5667,60 @@ def main():
     s.add_argument("name")
     s.set_defaults(fn=lambda a: None if runner_pid(a.name) else spawn_runner(a.name, dict(os.environ)))
 
-    args = p.parse_args()
+    return p
+
+
+AGENT_ACTIONS = {
+    "spec": {"list", "show", "new", "update", "task", "stage", "claim", "validate"},
+    "dag": {"list", "show", "next", "add", "set", "link", "unlink", "claim"},
+    "artifact": {"list", "show"},
+    "mcp": {"serve"},
+}
+
+
+def agent_command_refusal(args, name, project):
+    cmd = args.cmd
+    action = getattr(args, "action", None)
+    if args.project and args.project != project:
+        return "selecting another project is a lead command"
+    if getattr(args, "as_agent", None) not in (None, name):
+        return "acting as another agent is a lead command"
+    if cmd in ("ask", "note", "tell", "remember", "agents", "whoami"):
+        return None
+    if cmd in ("log", "last", "memory") and args.name == name and getattr(args, "add", None) is None:
+        return None
+    if cmd in AGENT_ACTIONS and action in AGENT_ACTIONS[cmd]:
+        if cmd == "spec" and action == "new" and args.assign is not None:
+            return "assigning a change is a lead command"
+        if cmd == "dag":
+            if args.network or (action == "set" and (args.spec is not None or args.retries is not None)):
+                return "those graph options are lead commands"
+            if action == "claim" and any(getattr(args, k) is not None
+                                         for k in ("title", "agent", "result", "spec", "desc", "retries")):
+                return "editing a task while claiming it is a lead command"
+        return None
+    return f"team {cmd}" + (f" {action}" if action else "") + " is a lead command"
+
+
+def main():
+    args = cli_parser().parse_args()
+    name = os.environ.get("TEAM_AGENT")
     if not getattr(args, "no_project", False):
-        resolve_project(args.project)
-    args.fn(args)
+        if name:
+            # Match agent MCP calls. Explicit project selection belongs to the lead.
+            resolve_project(None)
+        else:
+            resolve_project(args.project)
+    if not name or (args.cmd == "mcp" and args.action == "serve"):
+        return args.fn(args)
+    try:
+        refusal = agent_command_refusal(args, name, PROJECT or os.environ.get("TEAM_PROJECT"))
+        if refusal:
+            die(f"{refusal}. Ask the lead.")
+        args.fn(args)
+    finally:
+        if PROJECT:
+            print_agent_delivery(name, getattr(args, "delivered_answer", None))
 
 
 if __name__ == "__main__":
