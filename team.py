@@ -580,7 +580,12 @@ def state_of(a, show_quiet=False):
     if t:
         quiet = running_activity(a, t)[0] if show_quiet else 0
         return "running", running_label(t, quiet)
-    if runner_pid(name):
+    pid = runner_pid(name)
+    if pid:
+        held = read_json(agent_dir(name) / "turn.wait") or {}
+        if held.get("runner") == pid:    # the runner waits for a turn slot: nothing is working yet
+            group = a.get("group")
+            return "pending", f"waiting for a {group} slot" if group else "waiting for a turn slot"
         return "starting", "starting"
     if pending(name):
         return "pending", "message pending (no runner)"
@@ -1500,7 +1505,11 @@ def cmd_run(args):
             if not msgs:
                 break
             while not (adir / "stop.flag").exists() and not reserve_turn(name, slot):
+                # Held by a turn or group cap: say so, so the agent is not shown as working meanwhile.
+                if not (adir / "turn.wait").exists():
+                    atomic_write(adir / "turn.wait", json.dumps(dict(runner=os.getpid(), since=time.time())))
                 time.sleep(5)
+            (adir / "turn.wait").unlink(missing_ok=True)
             if (adir / "stop.flag").exists():
                 break
             try:
@@ -1511,6 +1520,7 @@ def cmd_run(args):
                 break                # leave later messages queued; the lead decides
     finally:
         try:
+            (adir / "turn.wait").unlink(missing_ok=True)
             (adir / "turn.slot").unlink(missing_ok=True)
             lock.unlink()
         except OSError:
@@ -3482,17 +3492,20 @@ HARNESS_VERDICT = ("VERDICT", "GATE", "PACKAGE", "HEAD", "BASE")
 
 
 def harness_fields(report, keys):
-    lines = (report or "").lstrip().splitlines()
-    fields = {}
-    for key, line in zip(keys, lines):
-        label, _, value = line.partition(":")
-        if label != key or not value.strip():
-            return None
-        fields[key.lower()] = value.strip()
-    if len(fields) != len(keys) or not HARNESS_SHA.fullmatch(fields["head"]):
-        return None
-    fields["head"] = fields["head"].lower()
-    return fields
+    """The block (READY: ... or VERDICT: ...) whose lines start with these keys in order. Agents often
+    narrate before it, so it may start on any line; the last complete block wins."""
+    lines = [line.strip().strip("`*").strip() for line in (report or "").splitlines()]
+    for start in reversed([i for i, line in enumerate(lines) if line.startswith(keys[0] + ":")]):
+        fields = {}
+        for key, line in zip(keys, lines[start:start + len(keys)]):
+            label, _, value = line.partition(":")
+            if label != key or not value.strip():
+                break
+            fields[key.lower()] = value.strip().strip("`").strip()
+        if len(fields) == len(keys) and HARNESS_SHA.fullmatch(fields["head"]):
+            fields["head"] = fields["head"].lower()
+            return fields
+    return None
 
 
 def harness_gate(n):

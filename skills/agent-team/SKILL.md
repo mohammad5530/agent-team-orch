@@ -377,7 +377,8 @@ team dag set --accept harness|manual [-g ID]
   accepts the prescribed READY, VERDICT and FACTS blocks at turn end.
   Builders use the READY header with their full HEAD. Fidelity and
   quality reviewers must name their gate, package and current build HEAD.
-  A missing or invalid block waits for the lead. Set the mode to
+  The block may follow narration or sit in a code fence; the last complete
+  block in the report counts. A missing or invalid block waits for the lead. Set the mode to
   `manual` to restore the graph's `auto_accept` behavior.
 - On conditions, the builder receives the verdict and reports a new
   READY from the same branch. Each gate with a prior verdict reviews the
@@ -520,6 +521,7 @@ or run `team reset NAME` before resending if the thread has grown very large.
 | A graph task `blocked` | The agent says why in the note. Answer it, change the task, or give it to another agent (`team dag set NODE --agent NAME`), then `retry` |
 | A task marked running whose agent is gone ("Agent gone" on the graph) | Its turn died. `team dag retry NODE` briefs it again |
 | `message pending (no runner)` in `team list` | The agent's process ended with a message unread. Any `team send NAME "carry on"` starts it again |
+| `waiting for a <group> slot` in `team list` | Its runner is alive but held: the group's cap (`--group-cap NAME=N`, 0 holds it) or the project's turn limit is full, or an exclusive task runs. It starts by itself when a slot frees; nothing is working meanwhile, so the dashboard shows it as pending, not with a spinner |
 | A question nobody answered | `team status` lists them. An agent with an open question is not working on the part that depends on it |
 | "The project's token budget is used up" | Ask the owner, then `team project set ID --token-budget N` |
 | A turn that runs for ever | `team stop NAME`; set `--turn-timeout` |

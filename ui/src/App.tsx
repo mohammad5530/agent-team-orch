@@ -30,7 +30,8 @@ function stateWords(a: AgentSummary, now: number): string {
   if (a.state === "running") return `Working · turn ${a.turns + 1} · ${span(now - (a.turn_started ?? now))}${(a.quiet ?? 0) >= 120 ? ` · silent for ${span(a.quiet ?? 0)}` : ""}`;
   if (a.state === "starting") return "Starting";
   if (a.state === "waiting") return `Waiting on the lead · ${a.open_questions.map((q) => q.qid).join(", ")}`;
-  if (a.state === "pending") return "Message waiting, no runner";
+  if (a.state === "pending")
+    return a.state_label?.startsWith("waiting for") ? `Message waiting · ${a.state_label}` : "Message waiting, no runner";
   if (a.state === "failed") return "Last turn failed";
   if (a.state === "stopped") return "Stopped by the lead";
   return a.turns ? `Idle · finished turn ${a.turns} ${ago(a.last_activity, now)}` : "Idle";
