@@ -345,7 +345,8 @@ team dag new [-g ID] --title T [--auto-accept] [--file graph.json | --from-spec 
 team dag add NODE --title T [--desc TEXT | --file BRIEF.md] [--dep NODE]... [--agent NAME] [--spec CHANGE] [--exclusive]
              [--artifact ID]... [--retries N] [--backend B --model M --effort E --sandbox S --role R --worktree]
 team dag link FROM TO | unlink FROM TO | rm NODE
-team dag show [NODE] | list | next
+team dag show [-g ID] [--summary | --all]
+team dag show NODE [-g ID] | team dag list | team dag next
 team dag start | pause                          # autopilot
 team dag done NODE | retry NODE [--note TEXT] | skip NODE
 team dag set NODE [--status S] [--agent NAME] [--note TEXT] [--result TEXT] [--exclusive | --no-exclusive]
@@ -372,6 +373,10 @@ team dag set NODE [--status S] [--agent NAME] [--note TEXT] [--result TEXT] [--e
 - States: waiting, ready, running, review, done, failed, blocked, skipped.
   Agents report `blocked` themselves with a note; `skip` leaves a task out
   and lets its dependents start.
+- Above 150 tasks, `team dag show -g ID` shows state counts by area and spec
+  change. Use `--summary` on a graph of any size or `--all` to list each task.
+  `dag_show` takes the corresponding `summary` and `all` options. Pass a
+  task ID to read its brief, result and history.
 - A whole graph in one go: `team dag new --file graph.json` with
   `{"title", "auto_accept", "nodes": [{"id", "title", "description",
   "deps", "agent", "backend", "model", "sandbox", "role", "spec",
@@ -395,7 +400,24 @@ links:
 | Overview | `/p/<project>/-/overview` | The fleet, every agent's turns on one time axis, tokens per hour, open questions, spec and graph progress |
 | Agents | `/p/<project>/<agent>` | An agent's chat: messages, narration, commands with output, questions, reports, pictures, artifacts handed over; its prompts, memory and a terminal view |
 | Specs | `/p/<project>/-/specs` | The board of changes by stage, with who is on each; a change opens with its tasks, requirements, scenarios and history |
-| Graph | `/p/<project>/-/graph/<graph>` | The tasks and their dependencies, coloured by state; a task opens with its brief, result and history |
+| Graph | `/p/<project>/-/graph/<graph>` | Progress and dependencies by area on large graphs, with drill-down to changes and tasks |
+
+Graph opens on task cards through 150 tasks. Above that, click an area,
+then a spec change, to see its tasks. The area's name comes from the first
+segment of the spec change ID. Tasks without a spec are under **No spec
+change**. Follow a dependency stub to its task, and use the breadcrumbs
+to go back up. Select a task to read its brief, result and history. Use
+**Show its chain** to see dependencies and dependents within two steps,
+and **Widen chain** to expand the view.
+Area views wrap long dependency columns into compact columns of changes.
+Each graph level opens at the top left at 100%. Scroll to see more or
+click **Fit** to zoom out, with a 70% minimum.
+
+**Now** groups running, ready and blocked tasks by state with the newest
+changes first and a separate list of tasks ready for the lead. **Table**
+shows the same tasks and filters as the graph in a scrollable table.
+Filter by state, agent, change, or text in the task ID or title. Copy the
+page address to share your filters and current view.
 
 **The owner acts there too.** Everything the owner does is in your inbox,
 signed `owner`, and ends your `team wait` like any other news:

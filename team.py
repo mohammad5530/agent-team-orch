@@ -64,7 +64,7 @@ Work graphs (a DAG of tasks with dependencies; -g GRAPH, default "main")
   team dag new [--title T] [--auto-accept] [--file GRAPH.json | --from-spec CHANGE]
   team dag add NODE --title T [--desc TEXT] [--dep NODE]... [--agent NAME] [--spec CHANGE] [--exclusive]
                [--backend B --model M --effort E --sandbox S --role R --cwd DIR] [--retries N]
-  team dag link FROM TO | unlink FROM TO | rm NODE | show | list | next
+  team dag link FROM TO | unlink FROM TO | rm NODE | show [--summary | --all] | list | next
   team dag set NODE [--status S] [--note TEXT] [--result TEXT] [--agent NAME] [--exclusive | --no-exclusive]
   team dag done NODE | retry NODE | skip NODE | claim NODE
   team dag start | pause                       autopilot: brief each task's agent when its
@@ -3296,17 +3296,29 @@ def graph_node_view(g, n, agents, creates_agents):
     return v
 
 
-def graph_view(g, full=False):
+GRAPH_SUMMARY_THRESHOLD = 150
+GRAPH_NODE_FIELDS = ("id", "title", "deps", "state", "agent", "spec", "created", "started", "ended",
+                     "exclusive", "stalled", "ready_note")
+
+
+def graph_dashboard_node(g, n, agents, creates_agents):
+    v = graph_node_view(g, n, agents, creates_agents)
+    # Its turn should be running, but its agent has no runner: the process died or was killed.
+    v["stalled"] = v["state"] == "running" and bool(n.get("agent")) and time.time() - (n.get("started") or 0) > 20 \
+        and not runner_pid(n["agent"])
+    return v
+
+
+def graph_view(g, full=False, summary=False):
     nodes, counts = [], {}
     creates_agents = autopilot_creates_agents(project_info())
     agents = {a["name"] for a in all_agents()} if not creates_agents else set()
     for n in g["nodes"].values():
-        v = graph_node_view(g, n, agents, creates_agents)
-        # Its turn should be running, but its agent has no runner: the process died or was killed.
-        v["stalled"] = v["state"] == "running" and bool(n.get("agent")) and time.time() - (n.get("started") or 0) > 20 \
-            and not runner_pid(n["agent"])
+        v = graph_dashboard_node(g, n, agents, creates_agents)
         counts[v["state"]] = counts.get(v["state"], 0) + 1
-        if not full:
+        if summary:
+            v = {k: v[k] for k in GRAPH_NODE_FIELDS if k in v}
+        elif not full:
             v["result"] = (n.get("result") or "")[:2500]
             v["history"] = (n.get("history") or [])[-12:]
         nodes.append(v)
@@ -3551,11 +3563,39 @@ def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None
     dag_advance(gid)
 
 
+DAG_STATE_ORDER = ("running", "review", "ready", "failed", "blocked", "waiting", "done", "skipped")
+
+
+def dag_summary(v):
+    areas = {}
+    for n in v["nodes"]:
+        spec = n.get("spec") or ""
+        area = spec.split("-", 1)[0] if spec else ""
+        groups = areas.setdefault(area, {"counts": {}, "changes": {}})
+        change = groups["changes"].setdefault(spec, {})
+        for counts in (groups["counts"], change):
+            counts[n["state"]] = counts.get(n["state"], 0) + 1
+    return dict({k: value for k, value in v.items() if k != "nodes"}, areas=[
+        dict(area=area, counts=groups["counts"], changes=[
+            dict(spec=spec, counts=counts) for spec, counts in sorted(groups["changes"].items())
+        ]) for area, groups in sorted(areas.items())
+    ])
+
+
 def dag_show_text(v):
     lines = [f"{v['id']} · {v['title']} · {v['done']}/{v['total']} done · autopilot {'on' if v['autopilot'] else 'off'}"
              + (" · finished turns count as done" if v["auto_accept"] else " · finished turns wait for the lead's check")]
-    order = ("running", "review", "ready", "failed", "blocked", "waiting", "done", "skipped")
-    for n in sorted(v["nodes"], key=lambda n: (order.index(n["state"]), n.get("created") or 0)):
+    if "areas" in v:
+        rows = [("Area / spec change", v["counts"])]
+        for a in v["areas"]:
+            rows.append((a["area"] or "No spec change", a["counts"]))
+            rows.extend((f"  {c['spec']}", c["counts"]) for c in a["changes"] if c["spec"])
+        width = max(len(label) for label, _ in rows)
+        lines.append(f"  {'Area / spec change':<{width}} " + " ".join(f"{s:>8}" for s in DAG_STATE_ORDER))
+        lines.extend(f"  {label:<{width}} " + " ".join(f"{counts.get(s, 0):>8}" for s in DAG_STATE_ORDER)
+                     for label, counts in [("Total", v["counts"])] + rows[1:])
+        return "\n".join(lines)
+    for n in sorted(v["nodes"], key=lambda n: (DAG_STATE_ORDER.index(n["state"]), n.get("created") or 0)):
         deps = f"  after {', '.join(n['deps'])}" if n.get("deps") else ""
         who = f"  @{n['agent']}" if n.get("agent") else ""
         spec = f"  spec:{n['spec']}" if n.get("spec") else ""
@@ -3624,7 +3664,13 @@ def cmd_dag(args):
             for h in (n.get("history") or [])[-10:]:
                 print(f"  {stamp(h['ts'])} {h['by']}: {h['status']}" + (f" ({h['note']})" if h.get("note") else ""))
             return
-        v = graph_view(g, full=True)
+        if args.summary and args.all:
+            die("team dag show: choose --summary or --all")
+        # Keep the existing JSON format for scripts unless they explicitly request a summary.
+        summary = args.summary or (not args.all and not args.json and len(g["nodes"]) > GRAPH_SUMMARY_THRESHOLD)
+        v = graph_view(g, full=not summary, summary=summary)
+        if summary:
+            v = dag_summary(v)
         print(json.dumps(v, indent=2) if args.json else dag_show_text(v))
         return
     if act == "next":
@@ -4734,7 +4780,7 @@ def _ns(**kw):
                 title=None, desc=None, dep=None, agent=None, spec=None, retries=None, status=None, result=None,
                 auto_accept=False, exclusive=None, from_spec=None, type=None, why=None, what=None, capability=None, task=None,
                 assign=None, undo=False, requirements=None, peek=False, add_dir=None, mcp=None, context=None,
-                context_from=None, image=None, wait=0, turn=None, all=False, verbose=False)
+                context_from=None, image=None, wait=0, turn=None, all=False, summary=False, verbose=False)
     base.update({k: None for k in SPAWN_KEYS})
     base.update(artifact=None, name=None, force=False, rules=None, rule=None, allow_path=None, deny_path=None,
                 deny_command=None, token_budget=None, max_turns=None, on_breach=None, add=None, clear=False,
@@ -4846,9 +4892,12 @@ def mcp_tools():
           dict(id=S("Artifact id.")), ["id"], lambda a: (cmd_artifact, _ns(action="show", names=[a["id"]]))),
         # ---- work graphs
         T("dag_list", "both", "The project's work graphs with their progress.", {}, [], lambda a: (cmd_dag, _ns(action="list"))),
-        T("dag_show", "both", "A work graph: every task with its state, dependencies and agent. With `node`, one task in full "
-          "(brief, result, history).", dict(graph=G, node=S("Task id.")), [],
-          lambda a: (cmd_dag, _ns(action="show", graph=g(a), names=[a["node"]] if a.get("node") else []))),
+        T("dag_show", "both", "A work graph. Above 150 tasks, defaults to state counts by area and spec change. "
+          "With `node`, one task in full (brief, result, history).",
+          dict(graph=G, node=S("Task id."), summary=B("Show state counts by area and spec change."),
+               all=B("List every task with its state, dependencies and agent.")), [],
+          lambda a: (cmd_dag, _ns(action="show", graph=g(a), names=[a["node"]] if a.get("node") else [],
+                                 summary=a.get("summary", False), all=a.get("all", False)))),
         T("dag_next", "both", "Tasks that can be started now (for an agent: its own and unassigned ones).", dict(graph=G), [],
           lambda a: (cmd_dag, _ns(action="next", graph=a.get("graph")))),
         T("dag_add_node", "both", "Add a task to a work graph. It starts when the tasks it depends on are done.",
@@ -5331,7 +5380,16 @@ def api(path, q):
     if path == "/api/spec":
         return spec_detail(one("kind", "change"), one("id"))
     if path == "/api/graphs":
-        return dict(graphs=[graph_view(g) for g in all_graphs()])
+        return dict(graphs=[graph_view(g, summary=one("view") == "summary") for g in all_graphs()])
+    if path == "/api/graph-task":
+        gid, nid = one("graph"), one("node")
+        g = read_json(graph_path(gid)) if NAME_RE.fullmatch(gid) else None
+        n = g["nodes"].get(nid) if g else None
+        if n is None:
+            return None
+        creates_agents = autopilot_creates_agents(project_info())
+        agents = {a["name"] for a in all_agents()} if not creates_agents else set()
+        return graph_dashboard_node(g, n, agents, creates_agents)
     if path == "/api/overview":
         return overview()
     if path == "/api/artifacts":
@@ -5409,7 +5467,7 @@ def cmd_serve(args):
                                     more["specs"] = specs_overview()
                                     seen["specs"] = (ssig, gsig, busy)
                                 if "graphs" in want and seen.get("graphs") != (gsig, busy):
-                                    more["graphs"] = api("/api/graphs", {"project": [pid]})
+                                    more["graphs"] = api("/api/graphs", {"project": [pid], "view": ["summary"]})
                                     seen["graphs"] = (gsig, busy)
                                 if "overview" in want and seen.get("overview") != (tsig, ssig, gsig):
                                     more["overview"] = overview()
@@ -5828,6 +5886,9 @@ def cli_parser():
     s.add_argument("--exclusive", action=argparse.BooleanOptionalAction,
                    help="add/set: run this task alone across the project's work graphs")
     s.add_argument("--from-spec", metavar="CHANGE", help="new: one task per task group of this OpenSpec change")
+    output = s.add_mutually_exclusive_group()
+    output.add_argument("--summary", action="store_true", help="show: state counts by area and spec change")
+    output.add_argument("--all", action="store_true", help="show: list every task, even in a large graph")
     s.add_argument("--json", action="store_true")
     s.add_argument("--as", dest="as_agent")
     s.add_argument("--backend", choices=BACKENDS, help="how to create the task's agent if it does not exist yet")
