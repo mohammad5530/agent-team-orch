@@ -90,6 +90,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
@@ -100,6 +101,7 @@ SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 BACKENDS = ("codex", "claude", "antigravity")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_MAX_RUNNING = 3
+QUIET_SECONDS = 120
 # The board a spec change moves across, and what a task in a work graph can be.
 STAGES = (("backlog", "Backlog"), ("in_progress", "In progress"), ("in_review", "In review"),
           ("in_qa", "In QA"), ("done", "Done"))
@@ -496,12 +498,20 @@ def active_turn(name):
     return t if t and pid_alive(t.get("runner")) else None
 
 
-def state_of(a):
+def running_label(turn, quiet=0):
+    elapsed = age(turn["started"])
+    if quiet >= QUIET_SECONDS:
+        elapsed += f", quiet {age(time.time() - quiet)}"
+    return f"running turn {turn['turn']} ({elapsed})"
+
+
+def state_of(a, show_quiet=False):
     """(code, label): code is one of running, starting, pending, waiting, failed, stopped, idle."""
     name = a["name"]
     t = active_turn(name)
     if t:
-        return "running", f"running turn {t['turn']} ({age(t['started'])})"
+        quiet = running_activity(a, t)[0] if show_quiet else 0
+        return "running", running_label(t, quiet)
     if runner_pid(name):
         return "starting", "starting"
     if pending(name):
@@ -1444,7 +1454,7 @@ def cmd_list(args):
         agents = [a for a in agents if a.get("group") == want]
     rows = [("NAME", "GROUP", "STATE", "TURNS", "BACKEND", "MODEL", "SANDBOX", "ACTIVE", "TOKENS", "OPEN Q", "ROLE")]
     for a in agents:
-        rows.append((a["name"], a.get("group") or "-", state_of(a)[1], str(a.get("turns", 0)), a.get("backend", "codex"),
+        rows.append((a["name"], a.get("group") or "-", state_of(a, show_quiet=True)[1], str(a.get("turns", 0)), a.get("backend", "codex"),
                      a.get("model") or "(default)", a["sandbox"], age(a.get("last_activity")),
                      fmt_usage(a.get("usage")), ",".join(sorted(open_questions(a["name"]))) or "-",
                      (a.get("role") or "")[:40]))
@@ -1727,18 +1737,134 @@ def antigravity_entries(recs):
     return [e for e in out if e["kind"] not in ("message", "thinking") or e["text"].strip()]
 
 
-def turn_entries(events_path, backend):
-    recs = []
-    for line in read_text(events_path).splitlines():
+def event_records(lines):
+    for line in lines:
         try:
-            recs.append(json.loads(line))
+            rec = json.loads(line)
         except json.JSONDecodeError:
-            pass
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("event"), dict):
+            yield rec
+
+
+def parse_turn_entries(recs, backend):
     entries = {"codex": codex_entries, "antigravity": antigravity_entries}.get(backend, claude_entries)(recs)
     for e in entries:
         if e.get("output") and "@@TEAM:" in e["output"]:
             e["output"] = MARK_RE.sub("(passed on by the team tool)", e["output"])
     return entries
+
+
+def turn_entries(events_path, backend):
+    return parse_turn_entries(event_records(read_text(events_path).splitlines()), backend)
+
+
+def tail_event_batches(path, size):
+    """Yield batches of complete JSONL records from the end, oldest first within each batch."""
+    with path.open("rb") as f:
+        fragments = []
+        end = size
+        while end:
+            start = max(0, end - 32768)
+            f.seek(start)
+            first, *lines = f.read(end - start).split(b"\n")
+            end = start
+            if lines:
+                lines[-1] += b"".join(reversed(fragments))
+                fragments = []
+            fragments.append(first)
+            if not start:
+                lines.insert(0, b"".join(reversed(fragments)))
+            yield list(event_records(line.decode("utf-8", "replace") for line in lines))
+
+
+def event_has_activity(rec, backend):
+    ev = rec["event"]
+    if backend == "codex":
+        kind = (ev.get("item") or {}).get("type")
+        if ev.get("type") == "item.updated" and kind not in ("agent_message", "reasoning"):
+            return False
+        if ev.get("type") in ("item.started", "item.updated", "item.completed") and kind == "reasoning":
+            return True
+    elif backend == "antigravity":
+        step = ev.get("step_update") or {}
+        if ev.get("event") == "step_update" and step.get("step_type") == "thinking":
+            return True
+    else:
+        # Stream deltas and tool results can occur well after the block they refer to.
+        if ev.get("type") == "stream_event":
+            stream = ev.get("event") or {}
+            block = stream.get("content_block") or {}
+            delta = stream.get("delta") or {}
+            return (block.get("type") in ("tool_use", "thinking", "redacted_thinking")
+                    or bool(delta.get("thinking") or (delta.get("text") or "").strip()
+                            or (block.get("text") or "").strip()))
+        content = (ev.get("message") or {}).get("content")
+        if isinstance(content, list):
+            if ev.get("type") == "user":
+                return any(b.get("type") == "tool_result" for b in content)
+            if ev.get("type") == "assistant" and any(
+                    b.get("type") in ("thinking", "redacted_thinking") for b in content):
+                return True
+    return any(e["kind"] != "error" for e in parse_turn_entries([rec], backend))
+
+
+def event_token_usage(ev, backend):
+    usage = ev.get("usage")
+    if backend == "claude":
+        stream = ev.get("event") or {}
+        usage = usage or stream.get("usage") or (stream.get("message") or ev.get("message") or {}).get("usage")
+    elif backend == "antigravity":
+        usage = usage or (ev.get("result") or {}).get("usage")
+    return {k: v for k, v in (usage or {}).items() if k.endswith("_tokens") and isinstance(v, (int, float))}
+
+
+@lru_cache(maxsize=128)
+def tail_activity(path, backend, size, mtime_ns):
+    """Find the last progress and the latest transcript entry, reusing the result for an unchanged log."""
+    latest, entry = None, None
+    usage, resolved = {}, set()
+    for batch in tail_event_batches(path, size):
+        if entry is None:
+            entries = parse_turn_entries(batch, backend)
+            if entries:
+                entry = entries[-1]
+        for rec in reversed(batch):
+            ts = rec.get("ts")
+            if not isinstance(ts, (int, float)):
+                continue
+            if latest is None and event_has_activity(rec, backend):
+                latest = ts
+            # Walk equal samples backwards to the timestamp at which each counter changed.
+            for key, value in event_token_usage(rec["event"], backend).items():
+                if key in resolved:
+                    continue
+                if key in usage and usage[key][0] != value:
+                    latest = max(latest or 0, usage.pop(key)[1])
+                    resolved.add(key)
+                else:
+                    usage[key] = value, ts
+            if latest is not None and ts <= latest and all(t <= latest for _, t in usage.values()):
+                return latest, entry
+    samples = [t for v, t in usage.values() if v]
+    if latest is not None:
+        samples.append(latest)
+    return max(samples, default=None), entry
+
+
+def running_activity(a, turn):
+    path = agent_dir(a["name"]) / "turns" / f"{turn['turn']:04d}.events.jsonl"
+    ts, entry = turn.get("started"), None
+    try:
+        st = path.stat()
+        last, entry = tail_activity(path, a.get("backend", "codex"), st.st_size, st.st_mtime_ns)
+        # No real progress yet (a turn that stalls at its first request): count from the turn's start,
+        # not the file's mtime, which blank retries keep moving.
+        ts = last if last is not None else (turn.get("started") or st.st_mtime)
+    except OSError:
+        pass
+    now = time.time()
+    return max(0, int(now - (ts if ts is not None else now))), entry
 
 
 # Pictures an agent mentions: `in backticks`, in a Markdown link, or as a bare path.
@@ -3303,14 +3429,18 @@ def cmd_status(args):
     """One screen for the lead: who is doing what, what waits on it, where the specs and graphs stand."""
     p = project_info()
     ags = all_agents()
-    states = {}
+    states, running = {}, []
     for a in ags:
-        s = state_of(a)[0]
+        s, label = state_of(a, show_quiet=True)
         states[s] = states.get(s, 0) + 1
+        if s == "running":
+            running.append((a["name"], label))
     words = dict(running="working", starting="starting", waiting="waiting on you", pending="message pending",
                  failed="failed", stopped="stopped", idle="idle")
     print(f"{p.get('name', PROJECT)} · {p.get('root', '')}")
     print(f"Agents: {len(ags)}" + "".join(f" · {n} {words.get(s, s)}" for s, n in sorted(states.items(), key=lambda x: -x[1])))
+    for name, label in running:
+        print(f"  {name}: {label}")
     for a in ags:
         for q, ev in sorted(open_questions(a["name"]).items()):
             print(f"  question {a['name']} {q}: {ev['text'][:110]}")
@@ -4601,11 +4731,12 @@ def effort_label(a):
 
 def api_agent_summary(a):
     name = a["name"]
-    code, label = state_of(a)
     t = active_turn(name)
+    quiet, entry = running_activity(a, t) if t else (None, None)
+    code, label = ("running", running_label(t, quiet)) if t else state_of(a)
     tdir = agent_dir(name) / "turns"
     metas = sorted(tdir.glob("*.meta.json"))
-    task, now, quiet, node = "", "", None, None
+    task, now, node = "", "", None
     # When it last got a message or finished a turn. Commands running inside a
     # turn do not count, so a list sorted by this does not jump about.
     activity = a.get("created") or 0
@@ -4614,19 +4745,12 @@ def api_agent_summary(a):
         activity = max(activity, m.get("started") or 0, m.get("ended") or 0)
         msgs = m.get("messages") or []
         task = msgs[-1]["text"] if msgs else ""
-        if code == "running":
-            stem = metas[-1].name[:-len(".meta.json")]
+        if t and m.get("turn") == t["turn"]:
             node = next((x.get("node") for x in msgs if x.get("node")), None)    # the graph task it works on
-            try:                     # seconds since the CLI last said anything: a hung turn shows here
-                quiet = max(0, int(time.time() - (tdir / f"{stem}.events.jsonl").stat().st_mtime))
-            except OSError:
-                quiet = int(time.time() - (m.get("started") or time.time()))
-            ents = turn_entries(tdir / f"{stem}.events.jsonl", a.get("backend", "codex"))
-            if ents:
-                e = ents[-1]         # what it is doing this second, and since when (for a live timer)
-                text = e.get("command") if e["kind"] == "command" else entry_text(e)
-                now = dict(kind=e["kind"], text=(text or "")[:300], since=e.get("ts"),
-                           running=e.get("state") == "running" or bool(e.get("streaming")))
+    if entry:
+        text = entry.get("command") if entry["kind"] == "command" else entry_text(entry)
+        now = dict(kind=entry["kind"], text=(text or "")[:300], since=entry.get("ts"),
+                   running=entry.get("state") == "running" or bool(entry.get("streaming")))
     return dict(name=name, role=a.get("role"), backend=a.get("backend", "codex"),
                 model=model_label(a), effort=effort_label(a), group=a.get("group") or "",
                 worktree=a.get("worktree"), turn_timeout=a.get("turn_timeout"), quiet=quiet, node=node,
@@ -4642,6 +4766,13 @@ def api_agent_summary(a):
                 mcp=a.get("mcp") or [], model_changes=a.get("model_changes") or [],
                 open_questions=[dict(qid=q, text=ev["text"], ts=ev["ts"])
                                 for q, ev in sorted(open_questions(name).items())])
+
+
+def quiet_refresh_at(agents):
+    """Send a fresh dashboard snapshot when a turn first goes quiet, even without new events."""
+    remaining = min((QUIET_SECONDS - a["quiet"] for a in agents
+                     if a["quiet"] is not None and a["quiet"] < QUIET_SECONDS), default=float("inf"))
+    return time.monotonic() + remaining
 
 
 def overview(hours=24):
@@ -4812,6 +4943,7 @@ def cmd_serve(args):
             self.end_headers()
             want = {w for w in (q.get("want") or [""])[0].split(",") if w in ("specs", "graphs", "overview")}
             seen_team = seen_agent = None
+            team_refresh = agent_refresh = float("inf")
             seen, slow = {}, 0.0
             beat = time.time()
             while True:
@@ -4821,13 +4953,15 @@ def cmd_serve(args):
                     try:
                         use_project(pid)
                         tsig = team_sig()
-                        if tsig != seen_team:
+                        if tsig != seen_team or time.monotonic() >= team_refresh:
                             seen_team, team = tsig, api("/api/state", {"project": [pid]})
+                            team_refresh = quiet_refresh_at(team["agents"])
                         if name and NAME_RE.match(name) and (agent_dir(name) / "agent.json").exists():
                             sig = agent_sig(name)
-                            if sig != seen_agent:
+                            if sig != seen_agent or time.monotonic() >= agent_refresh:
                                 seen_agent = sig
                                 agent = api("/api/agent", {"project": [pid], "name": [name], "turns": q.get("turns") or ["12"]})
+                                agent_refresh = quiet_refresh_at([agent["agent"]])
                         if want and time.time() - slow >= 1.0:      # these walk folders: once a second is live enough
                             slow = time.time()
                             try:

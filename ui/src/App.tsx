@@ -27,7 +27,7 @@ const TONE: Record<StatusDotState, "neutral" | "info" | "warning" | "danger" | "
 const dotOf = (a: AgentSummary): StatusDotState => (a.state === "idle" && a.turns > 0 ? "finished" : DOT[a.state]);
 
 function stateWords(a: AgentSummary, now: number): string {
-  if (a.state === "running") return `Working · turn ${a.turns + 1} · ${span(now - (a.turn_started ?? now))}${(a.quiet ?? 0) >= 300 ? ` · silent for ${span(a.quiet ?? 0)}` : ""}`;
+  if (a.state === "running") return `Working · turn ${a.turns + 1} · ${span(now - (a.turn_started ?? now))}${(a.quiet ?? 0) >= 120 ? ` · silent for ${span(a.quiet ?? 0)}` : ""}`;
   if (a.state === "starting") return "Starting";
   if (a.state === "waiting") return `Waiting on the lead · ${a.open_questions.map((q) => q.qid).join(", ")}`;
   if (a.state === "pending") return "Message waiting, no runner";

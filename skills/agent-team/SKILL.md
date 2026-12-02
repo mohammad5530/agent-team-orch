@@ -447,6 +447,12 @@ with you and the owner's word.
 
 ## When something goes wrong
 
+After two minutes without a command or tool starting or finishing, a reasoning
+item, a non-blank message, or a token usage change, `team list` and
+`team status` show how long the running turn has been quiet. Check
+`team log NAME`, then use `team stop NAME` and resend if the turn has stalled,
+or run `team reset NAME` before resending if the thread has grown very large.
+
 | What you see | What to do |
 | --- | --- |
 | `TURN n FAILED` | `team log NAME`. Fix the cause (a missing file, a wrong model id, a permission), then `team send NAME "..."`; `team reset NAME` first if the thread is confused |
