@@ -3649,17 +3649,25 @@ def harness_gate(n):
     return None
 
 
-def harness_build(n):
-    return re.match(r"^(?:builder|agy-build|refactor|build)(?:-|$)", n.get("agent") or "") is not None
-
-
 def harness_target(g, n):
-    builds = [g["nodes"][i] for i in n.get("deps") or [] if i in g["nodes"] and harness_build(g["nodes"][i])]
+    deps = [g["nodes"][i] for i in n.get("deps") or [] if i in g["nodes"]]
+    candidates = [dep for dep in deps if dep.get("agent") and dep["agent"] not in RESERVED]
+    builds = [dep for dep in candidates if harness_ready(dep)]
+    if not builds:
+        # A sole assigned dependency is still the target before its READY is available.
+        builds = candidates
     return builds[0] if len(builds) == 1 else None
 
 
-def harness_ready(n):
-    ready = (n.get("harness") or {}).get("ready") or harness_fields(n.get("result"), HARNESS_READY)
+def harness_ready(n, report=None):
+    if not n.get("agent") or n["agent"] in RESERVED:
+        return None
+    ready = None
+    if report is None:
+        ready = (n.get("harness") or {}).get("ready")
+        report = n.get("result") or ""
+    if not ready and "READY:" in report:
+        ready = harness_fields(report, HARNESS_READY)
     return ready if ready and ready["repo"] in ("core", "admin") else None
 
 
@@ -3699,7 +3707,7 @@ def harness_merge_ready(g, deps):
 
 def harness_summary(g, n):
     gate = harness_gate(n)
-    build = harness_target(g, n) if gate else n if harness_build(n) else None
+    build = harness_target(g, n) if gate else n if harness_ready(n) else None
     if not build:
         return None
     state = build.get("harness") or {}
@@ -3953,10 +3961,7 @@ def harness_reopen(n, note):
     node_log(n, "pending", note, by="autopilot")
 
 
-def harness_accept_build(g, n, report):
-    ready = harness_fields(report, HARNESS_READY)
-    if not ready or ready["repo"] not in ("core", "admin"):
-        return "review", "expected a READY block with a full HEAD"
+def harness_accept_build(g, n, ready):
     previous = harness_ready(n)
     state = n.setdefault("harness", {})
     rework = state.get("rework")
@@ -4016,8 +4021,8 @@ def harness_accept_review(g, n, report, res):
 def harness_accept(g, n, report, res):
     if harness_gate(n):
         return harness_accept_review(g, n, report, res)
-    if harness_build(n):
-        return harness_accept_build(g, n, report)
+    if ready := harness_ready(n, report or ""):
+        return harness_accept_build(g, n, ready)
     if re.match(r"^archaeology(?:-|$)", n.get("agent") or "") and re.match(r"\s*FACTS:[^\S\r\n]*\S", report or ""):
         return "done", "accepted FACTS report"
     return "review", "waiting for the lead's check"

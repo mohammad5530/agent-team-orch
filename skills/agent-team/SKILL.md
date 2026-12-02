@@ -375,8 +375,10 @@ team dag set --accept harness|manual [-g ID]
   `dag_create` for the harness review loop. Use `dag_set_accept` or
   `team dag set --accept harness` on an existing graph. Harness mode
   accepts the prescribed READY, VERDICT and FACTS blocks at turn end.
-  Builders use the READY header with their full HEAD. Fidelity and
-  quality reviewers must name their gate, package and current build HEAD.
+  The build's assigned agent reports READY with the full HEAD. Link each
+  review directly to its build task. If a review has several assigned
+  dependencies, a single dependency with a valid READY identifies the
+  build. Reviewers must name their gate, package and current build HEAD.
   The block may follow narration or sit in a code fence; the last complete
   block in the report counts. A missing or invalid block waits for the lead.
   `team dag reaccept -g GRAPH [NODE...]` (MCP `dag_reaccept`, lead only) runs the

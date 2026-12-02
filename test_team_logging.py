@@ -121,6 +121,39 @@ class LoggingTests(unittest.TestCase):
             self.assertIn("one: done", out)
             self.assertIn("two: done", out)
 
+    def test_harness_accepts_reviews_of_a_docs_agent_build(self):
+        builder = "agy-docs-1"
+        self.graph(dict(id="docs", agent=builder),
+                   dict(id="facts", agent=self.agent["name"]),
+                   dict(id="fidelity", agent="review-1", deps=["facts", "docs"]),
+                   dict(id="quality", agent="code-review-1", deps=["docs"]),
+                   dict(id="merge", agent="lead", deps=["fidelity", "quality"]))
+        head = "1" * 40
+        base = "2" * 40
+        self.running("facts")
+        team.dag_turn_done("main", "facts", self.agent["name"], "ok", "FACTS: 1", 1)
+        self.running("docs", builder)
+        ready = (f"READY: WP-docs-001\nREPO: core\nBRANCH: docs\nHEAD: {head}\nBASE: {base}\n"
+                 "HANDOFF: work/handoffs/WP-docs-001.md\nCHECKS: fixture -> passed")
+        team.dag_turn_done("main", "docs", builder, "ok", ready, 1)
+        self.assertEqual(self.node("docs")["status"], "done")
+
+        # A build already accepted by the lead may only have its saved result.
+        team.graph_edit("main", lambda graph: graph["nodes"]["docs"].pop("harness"))
+        for gate, agent in (("fidelity", "review-1"), ("quality", "code-review-1")):
+            self.running(gate, agent)
+            verdict = f"VERDICT: approve\nGATE: {gate}\nPACKAGE: WP-docs-001\nHEAD: {head}\nBASE: {base}"
+            team.dag_turn_done("main", gate, agent, "ok", verdict, 1)
+            self.assertEqual(self.node(gate)["status"], "done")
+
+        graph = team.load_graph("main")
+        self.assertEqual(team.node_state(graph, graph["nodes"]["merge"]), "ready")
+        self.assertEqual(set(self.node("docs")["harness"]["verdicts"]), {"fidelity", "quality"})
+        log = self.cli("logs", "dag", "-n", "20")
+        self.assertIn(f"accepted READY at {head}", log)
+        self.assertIn(f"fidelity verdict approve at {head}", log)
+        self.assertIn(f"quality verdict approve at {head}", log)
+
     def test_group_wait_label_and_runner_events(self):
         adir = team.agent_dir(self.agent["name"])
         team.atomic_write(adir / "runner.lock", json.dumps(dict(pid=os.getpid())))
