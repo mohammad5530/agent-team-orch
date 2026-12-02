@@ -773,7 +773,6 @@ def codex_cmd(a, last_path, images=()):
     cfg = [
         "-c", f'model_reasoning_effort="{a.get("effort") or "medium"}"',
         "-c", 'model_reasoning_summary="detailed"',
-        "-c", "model_supports_reasoning_summaries=true",
         "-c", f'sandbox_mode="{a["sandbox"]}"',
         "-c", "sandbox_workspace_write.writable_roots=[" + ",".join(f"'{r}'" for r in roots) + "]",
         "-c", "sandbox_workspace_write.network_access=" + ("true" if a.get("network") else "false"),
@@ -788,7 +787,10 @@ def codex_cmd(a, last_path, images=()):
         q = json.dumps
         cfg += ["-c", f"mcp_servers.team.command={q(own['command'])}",
                 "-c", "mcp_servers.team.args=[" + ",".join(q(x) for x in own["args"]) + "]",
-                "-c", "mcp_servers.team.env={" + ",".join(f"{k}={q(v)}" for k, v in own["env"].items()) + "}"]
+                "-c", "mcp_servers.team.env={" + ",".join(f"{k}={q(v)}" for k, v in own["env"].items()) + "}",
+                # codex exec runs with approval "never": without this, every team tool call is refused
+                # as "approval required" (seen with codex-cli 0.172).
+                "-c", 'mcp_servers.team.default_tools_approval_mode="approve"']
     common = ["--json", "--skip-git-repo-check", "-o", str(last_path)]
     if a.get("model"):
         common += ["-m", a["model"]]
