@@ -341,20 +341,28 @@ artifacts it needs. The default graph is `main`; `-g ID` names another.
 
 ```bash
 team dag new [-g ID] --title T [--auto-accept] [--file graph.json | --from-spec CHANGE]
-team dag add NODE --title T [--desc TEXT | --file BRIEF.md] [--dep NODE]... [--agent NAME] [--spec CHANGE]
+team dag add NODE --title T [--desc TEXT | --file BRIEF.md] [--dep NODE]... [--agent NAME] [--spec CHANGE] [--exclusive]
              [--artifact ID]... [--retries N] [--backend B --model M --effort E --sandbox S --role R --worktree]
 team dag link FROM TO | unlink FROM TO | rm NODE
 team dag show [NODE] | list | next
 team dag start | pause                          # autopilot
 team dag done NODE | retry NODE [--note TEXT] | skip NODE
-team dag set NODE [--status S] [--agent NAME] [--note TEXT] [--result TEXT]
+team dag set NODE [--status S] [--agent NAME] [--note TEXT] [--result TEXT] [--exclusive | --no-exclusive]
 ```
 
 - **Autopilot** briefs each task that is ready (everything it depends on
   is done) to its agent, with the reports of the tasks before it as
-  context. An agent that does not exist yet is created from the task's
-  run options. An agent gets one task at a time; `max_running` still caps
-  concurrent turns.
+  context. By default it creates missing agents from the task's run options.
+  Use `team project set ID --autopilot-creates-agents off` to let the lead
+  stage the rollout and configure the agents' limits with `team spawn`.
+  A task with a missing agent stays ready and is briefed once the lead
+  spawns the agent. The lead can also set this through `team_project_scheduling`.
+- Assign a task to `lead` for work the lead handles. When dependencies clear,
+  the task appears once in the lead's inbox. Close it with
+  `team dag set NODE --status done --result "..."`.
+- Add `--exclusive` on `team dag add` or set `exclusive: true` through MCP
+  or graph JSON. Autopilot lets running graph tasks finish before briefing
+  the exclusive task and waits for it to finish before briefing more tasks.
 - **A finished turn moves the task on**: to `review`, where you check it
   and `team dag done NODE` it, which starts what it unblocks; or
   `team dag retry NODE --note "what is wrong"`, which briefs its agent
@@ -366,7 +374,7 @@ team dag set NODE [--status S] [--agent NAME] [--note TEXT] [--result TEXT]
 - A whole graph in one go: `team dag new --file graph.json` with
   `{"title", "auto_accept", "nodes": [{"id", "title", "description",
   "deps", "agent", "backend", "model", "sandbox", "role", "spec",
-  "artifacts", "retries"}]}`, or the `dag_create` MCP tool with the same
+  "artifacts", "retries", "exclusive"}]}`, or the `dag_create` MCP tool with the same
   shape. Cycles are refused.
 - Write each task's description as a brief: it is all its agent gets,
   besides the results of the tasks before it.
@@ -417,7 +425,7 @@ with you and the owner's word.
 
 - **You, the lead**: add it to your own CLI once; `team mcp config` prints
   the command for Claude Code, Codex and Antigravity. Then everything here
-  is a tool call: `team_status`, `team_spawn`, `team_send`, `team_answer`,
+  is a tool call: `team_status`, `team_project_scheduling`, `team_spawn`, `team_send`, `team_answer`,
   `team_wait`, `team_inbox`, `team_last`, `team_log`, `team_stop`,
   `team_broadcast`, `spec_list`, `spec_show`, `spec_create`, `spec_update`,
   `spec_task`, `spec_stage`, `spec_assign`, `spec_validate`, `spec_archive`, `spec_retire`,
@@ -446,6 +454,9 @@ with you and the owner's word.
 - Let a work graph carry the order and the hand-overs instead of your
   memory; one graph per feature keeps each small.
 - Raise `max_running` only as far as you can check the results.
+- Set group turn caps with `team project set ID --group-cap build=3 --group-cap review=4`.
+  Runners wait for both a project slot and a group slot. `team status`
+  shows running counts against each cap. Use `--group-cap NAME=0` to remove one.
 - Cap the spend and the hangs: `team project set ID --token-budget N`
   stops new turns once the project has used N tokens (0 lifts it);
   `--turn-timeout MIN` stops a turn that runs too long.

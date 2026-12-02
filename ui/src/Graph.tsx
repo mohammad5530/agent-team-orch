@@ -141,7 +141,8 @@ function NodeCard({ p, now, scope, selected, dim, onPick }: { p: Placed; now: nu
             spec
           </span>
         )}
-        <span className={cn("flex-none tabular-nums", n.stalled ? "text-amber-600 dark:text-amber-400" : s.ink)}>{n.stalled ? "Agent gone" : time || s.label}</span>
+        {n.exclusive && <span className="flex-none">Exclusive</span>}
+        <span className={cn("min-w-0 truncate tabular-nums", n.stalled ? "text-amber-600 dark:text-amber-400" : s.ink)}>{n.stalled ? "Agent gone" : time || n.ready_note || s.label}</span>
       </span>
     </button>
   );
@@ -231,7 +232,8 @@ function Detail({ g, n, project, now, scope, pick, openSpec, close }: { g: Graph
 
       <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
         <Badge tone={s.tone} dot>{s.label}</Badge>
-        <span className="text-muted-foreground">{s.hint}</span>
+        {n.exclusive && <Badge tone="neutral">Exclusive</Badge>}
+        <span className="text-muted-foreground">{n.ready_note ?? s.hint}</span>
       </div>
 
       {n.stalled && (

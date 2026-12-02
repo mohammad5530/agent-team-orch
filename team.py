@@ -10,6 +10,7 @@ Projects
   team project add ID --root DIR [--name "Title"]   register a project
   team project list
   team project rules [ID]                           path of the project's rules file for agents
+  team project set [ID] [--autopilot-creates-agents on|off] [--group-cap NAME=N]...
   Pick the project with -p ID, the TEAM_PROJECT variable, or by standing inside its root.
 
 Lead commands
@@ -61,10 +62,10 @@ Specs (OpenSpec, in the project's openspec/ folder; the lead and agents both use
 
 Work graphs (a DAG of tasks with dependencies; -g GRAPH, default "main")
   team dag new [--title T] [--auto-accept] [--file GRAPH.json | --from-spec CHANGE]
-  team dag add NODE --title T [--desc TEXT] [--dep NODE]... [--agent NAME] [--spec CHANGE]
+  team dag add NODE --title T [--desc TEXT] [--dep NODE]... [--agent NAME] [--spec CHANGE] [--exclusive]
                [--backend B --model M --effort E --sandbox S --role R --cwd DIR] [--retries N]
   team dag link FROM TO | unlink FROM TO | rm NODE | show | list | next
-  team dag set NODE [--status S] [--note TEXT] [--result TEXT] [--agent NAME]
+  team dag set NODE [--status S] [--note TEXT] [--result TEXT] [--agent NAME] [--exclusive | --no-exclusive]
   team dag done NODE | retry NODE | skip NODE | claim NODE
   team dag start | pause                       autopilot: brief each task's agent when its
                                                dependencies are done; a finished turn moves it on
@@ -313,6 +314,48 @@ def project_info():
     return read_json(PROJECTS / PROJECT / "project.json") or {}
 
 
+def autopilot_creates_agents(project):
+    return project.get("autopilot_creates_agents", True)
+
+
+def set_scheduling_options(project, creates_agents=None, group_caps=None):
+    if creates_agents is not None:
+        if not isinstance(creates_agents, bool):
+            die("autopilot_creates_agents must be a boolean")
+        project["autopilot_creates_agents"] = creates_agents
+    if group_caps:
+        caps = project.setdefault("group_caps", {})
+        for name, cap in group_caps.items():
+            if not NAME_RE.fullmatch(name) or type(cap) is not int or cap < 0:
+                die("group caps use NAME=N, where NAME is a group and N is a non-negative integer")
+            if cap:
+                caps[name] = cap
+            else:
+                caps.pop(name, None)
+
+
+def scheduling_options(project):
+    return dict(autopilot_creates_agents=autopilot_creates_agents(project), group_caps=project.get("group_caps") or {})
+
+
+def on_off(value):
+    if value.lower() in ("on", "true"):
+        return True
+    if value.lower() in ("off", "false"):
+        return False
+    raise argparse.ArgumentTypeError("use on or off")
+
+
+def cmd_project_scheduling(args):
+    path = PROJECTS / PROJECT / "project.json"
+    with locked(path):
+        p = project_info()
+        set_scheduling_options(p, args.creates_agents, args.group_caps)
+        if args.creates_agents is not None or args.group_caps:
+            atomic_write(path, json.dumps(p, indent=2))
+    print(json.dumps(scheduling_options(p), indent=2))
+
+
 def rules_path():
     return PROJECTS / PROJECT / "RULES.md"
 
@@ -366,29 +409,39 @@ def cmd_project(args):
         return
     if args.action == "set":         # project-wide defaults for new agents
         resolve_project(args.id or args.project)
-        p = project_info()
-        for backend, model in (("codex", args.default_model), ("claude", args.default_claude_model),
-                               ("antigravity", args.default_antigravity_model)):
-            if model is not None:
-                p.setdefault("default_models", {})[backend] = model
-        if args.default_effort:
-            p["default_effort"] = args.default_effort
-        if args.max_running:
-            p["max_running"] = args.max_running
-        if args.token_budget is not None:    # 0 lifts it
-            p["token_budget"] = args.token_budget
-        if args.turn_timeout is not None:    # minutes; 0 lifts it
-            p["turn_timeout"] = args.turn_timeout
-        if args.openspec_dir:
-            p["openspec_dir"] = args.openspec_dir
-        if args.backends:            # e.g. "codex", or "codex,claude" to allow both again
-            names = [b.strip() for b in args.backends.split(",") if b.strip()]
-            if any(b not in BACKENDS for b in names):
-                die(f"backends are: {', '.join(BACKENDS)}")
-            p["allowed_backends"] = names
-        atomic_write(PROJECTS / PROJECT / "project.json", json.dumps(p, indent=2))
-        print(json.dumps({k: p.get(k) for k in ("id", "default_models", "default_effort", "max_running", "allowed_backends",
-                                                  "token_budget", "turn_timeout", "openspec_dir")}, indent=2))
+        caps = {}
+        for entry in args.group_cap or []:
+            name, _, number = entry.partition("=")
+            if not re.fullmatch(r"[0-9]+", number):
+                die("group caps use NAME=N, where N is a non-negative integer")
+            caps[name] = int(number)
+        path = PROJECTS / PROJECT / "project.json"
+        with locked(path):
+            p = project_info()
+            set_scheduling_options(p, args.autopilot_creates_agents, caps)
+            for backend, model in (("codex", args.default_model), ("claude", args.default_claude_model),
+                                   ("antigravity", args.default_antigravity_model)):
+                if model is not None:
+                    p.setdefault("default_models", {})[backend] = model
+            if args.default_effort:
+                p["default_effort"] = args.default_effort
+            if args.max_running:
+                p["max_running"] = args.max_running
+            if args.token_budget is not None:    # 0 lifts it
+                p["token_budget"] = args.token_budget
+            if args.turn_timeout is not None:    # minutes; 0 lifts it
+                p["turn_timeout"] = args.turn_timeout
+            if args.openspec_dir:
+                p["openspec_dir"] = args.openspec_dir
+            if args.backends:            # e.g. "codex", or "codex,claude" to allow both again
+                names = [b.strip() for b in args.backends.split(",") if b.strip()]
+                if any(b not in BACKENDS for b in names):
+                    die(f"backends are: {', '.join(BACKENDS)}")
+                p["allowed_backends"] = names
+            atomic_write(path, json.dumps(p, indent=2))
+        result = {k: p.get(k) for k in ("id", "default_models", "default_effort", "max_running", "allowed_backends",
+                                       "token_budget", "turn_timeout", "openspec_dir")}
+        print(json.dumps(dict(result, **scheduling_options(p)), indent=2))
 
 
 # ------------------------------------------------------------ agent state
@@ -430,7 +483,7 @@ def emit(name, kind, **data):
 def out_dirs():
     """Where events for the lead are written: one folder per agent, and one for the owner."""
     dirs = [d / "out" for d in AGENTS.iterdir()] if AGENTS.is_dir() else []
-    return dirs + [PROJECTS / PROJECT / "owner" / "out"]
+    return dirs + [PROJECTS / PROJECT / "owner" / "out", graph_lead_out()]
 
 
 def unread_events():
@@ -440,7 +493,7 @@ def unread_events():
             ev = read_json(f)
             if ev:
                 evs.append((f, ev))
-    evs.sort(key=lambda x: x[0].name)
+    evs.sort(key=lambda x: x[1].get("ts", 0))
     return evs
 
 
@@ -450,7 +503,15 @@ def recent_events(limit=40):
     for d in out_dirs():
         files += [(f, True) for f in d.glob("*.json")]
         files += [(f, False) for f in (d / "read").glob("*.json")]
-    files.sort(key=lambda x: x[0].name, reverse=True)
+    def event_order(item):
+        prefix = item[0].name.split("-", 1)[0]
+        if prefix.isdecimal():
+            return int(prefix)
+        try:
+            return item[0].stat().st_mtime_ns
+        except OSError:
+            return 0
+    files.sort(key=event_order, reverse=True)
     out = []
     for f, unread in files[:limit]:
         ev = read_json(f)
@@ -1076,8 +1137,27 @@ def scan_event(backend, ev, st):
 
 # ------------------------------------------------------------------ runner
 
-def running_count(exclude):
-    return sum(1 for a in all_agents() if a["name"] != exclude and active_turn(a["name"]))
+def reserve_turn(name, slot):
+    """Serialize admission, including runners that have not launched their backend yet."""
+    with locked(PROJECTS / PROJECT / "turn-slots"):
+        p = project_info()
+        total_cap = int(os.environ.get("TEAM_MAX_RUNNING") or p.get("max_running", DEFAULT_MAX_RUNNING))
+        group = load_agent(name).get("group") or ""
+        group_cap = (p.get("group_caps") or {}).get(group)
+        groups = []
+        for a in all_agents():
+            other = a["name"]
+            if other == name:
+                continue
+            reservation = read_json(agent_dir(other) / "turn.slot") or {}
+            if pid_alive(reservation.get("runner")):
+                groups.append(reservation.get("group") or "")
+            elif active_turn(other):
+                groups.append(a.get("group") or "")
+        if len(groups) >= total_cap or (group_cap and groups.count(group) >= group_cap):
+            return False
+        atomic_write(slot, json.dumps(dict(runner=os.getpid(), group=group)))
+        return True
 
 
 MARK_RE = re.compile(r"@@TEAM:([A-Za-z0-9+/=]+)@@")
@@ -1398,18 +1478,24 @@ def cmd_run(args):
             time.sleep(0.3)
     try:
         (adir / "stop.flag").unlink(missing_ok=True)
+        slot = adir / "turn.slot"
         while True:
             files, msgs, receipts = next_turn_messages(name)
             if not msgs:
                 break
-            cap = int(os.environ.get("TEAM_MAX_RUNNING") or
-                      project_info().get("max_running", DEFAULT_MAX_RUNNING))
-            while running_count(name) >= cap and not (adir / "stop.flag").exists():
+            while not (adir / "stop.flag").exists() and not reserve_turn(name, slot):
                 time.sleep(5)
-            if run_turn(name, files, msgs, receipts) != "ok":
+            if (adir / "stop.flag").exists():
+                break
+            try:
+                status = run_turn(name, files, msgs, receipts)
+            finally:
+                slot.unlink(missing_ok=True)
+            if status != "ok":
                 break                # leave later messages queued; the lead decides
     finally:
         try:
+            (adir / "turn.slot").unlink(missing_ok=True)
             lock.unlink()
         except OSError:
             pass
@@ -1509,6 +1595,7 @@ def cmd_spawn(args):
     extra = (f", {len(context)} context item(s)" if context else "") + (f", {len(images)} image(s)" if images else "") \
         + (f", artifact(s) {', '.join(arts)}" if arts else "")
     print(f"spawned {a['name']} ({a['backend']}, {a['sandbox']}, cwd {a['cwd']}{extra}). Follow with: team wait")
+    dag_advance()
 
 
 def cmd_send(args):
@@ -3114,6 +3201,14 @@ def graph_path(gid):
     return PROJECTS / PROJECT / "graphs" / f"{gid}.json"
 
 
+def graph_lock():
+    return locked(PROJECTS / PROJECT / "graphs" / "schedule")
+
+
+def graph_lead_out():
+    return PROJECTS / PROJECT / "lead" / "out"
+
+
 def all_graphs():
     d = PROJECTS / PROJECT / "graphs"
     return [g for g in (read_json(f) for f in sorted(d.glob("*.json"))) if g] if d.is_dir() else []
@@ -3130,13 +3225,16 @@ def load_graph(gid):
 
 def graph_edit(gid, fn):
     """Change a graph under its lock. `fn` gets the graph and may die; what it returns is returned."""
-    path = graph_path(gid)
-    with locked(path):
+    with graph_lock():
         g = load_graph(gid)
         out = fn(g)
-        g["updated"] = time.time()
-        atomic_write(path, json.dumps(g, indent=2))
+        save_graph(g)
     return out
+
+
+def save_graph(g):
+    g["updated"] = time.time()
+    atomic_write(graph_path(g["id"]), json.dumps(g, indent=2))
 
 
 def node_state(g, n):
@@ -3168,11 +3266,22 @@ def graph_cycle(nodes):
     return sorted(i for i, k in left.items() if k) or None
 
 
+def graph_node_view(g, n, agents, creates_agents):
+    v = dict(n, state=node_state(g, n))
+    if v["state"] == "ready":
+        if n.get("agent") == "lead":
+            v["ready_note"] = "ready for the lead"
+        elif not creates_agents and n.get("agent") and n["agent"] not in agents:
+            v["ready_note"] = "no agent yet"
+    return v
+
+
 def graph_view(g, full=False):
     nodes, counts = [], {}
+    creates_agents = autopilot_creates_agents(project_info())
+    agents = {a["name"] for a in all_agents()} if not creates_agents else set()
     for n in g["nodes"].values():
-        v = dict(n)
-        v["state"] = node_state(g, n)
+        v = graph_node_view(g, n, agents, creates_agents)
         # Its turn should be running, but its agent has no runner: the process died or was killed.
         v["stalled"] = v["state"] == "running" and bool(n.get("agent")) and time.time() - (n.get("started") or 0) > 20 \
             and not runner_pid(n["agent"])
@@ -3197,12 +3306,17 @@ def graphs_sig():
                     parts.append((e.name, s.st_mtime_ns, s.st_size))
     except OSError:
         pass
-    return hash(tuple(sorted(parts)))
+    creates = autopilot_creates_agents(project_info())
+    agents = tuple(sorted(a["name"] for a in all_agents())) if not creates else ()
+    return hash((tuple(sorted(parts)), creates, agents))
 
 
-def make_node(nid, title="", description="", deps=(), agent="", spawn=None, spec="", retries=0, artifacts=None):
+def make_node(nid, title="", description="", deps=(), agent="", spawn=None, spec="", retries=0, artifacts=None,
+              exclusive=False):
     if not NAME_RE.match(nid or ""):
         die(f"task ids are lowercase letters, digits and dashes (max 31), not {nid!r}")
+    if exclusive is not None and not isinstance(exclusive, bool):
+        die(f"task {nid}: exclusive must be a boolean")
     n = dict(id=nid, title=title or nid, description=description or "", deps=list(dict.fromkeys(deps or [])),
              status="pending", agent=agent or "", spec=spec or "", created=time.time(), attempts=0)
     sp = {k: v for k, v in (spawn or {}).items() if k in SPAWN_KEYS and v not in (None, "", [], False)}
@@ -3216,6 +3330,8 @@ def make_node(nid, title="", description="", deps=(), agent="", spawn=None, spec
         n["retries"] = int(retries)
     if artifacts:
         n["artifacts"] = gather_artifacts(artifacts)
+    if exclusive:
+        n["exclusive"] = True
     return n
 
 
@@ -3235,7 +3351,7 @@ def graph_create(gid, title="", auto_accept=False, nodes=()):
     if not NAME_RE.match(gid or ""):
         die("work graph ids are lowercase letters, digits and dashes")
     path = graph_path(gid)
-    with locked(path):
+    with graph_lock():
         if path.exists():
             die(f"work graph {gid!r} already exists (team dag show -g {gid})")
         g = dict(id=gid, title=title or gid, created=time.time(), updated=time.time(), autopilot=False,
@@ -3243,7 +3359,7 @@ def graph_create(gid, title="", auto_accept=False, nodes=()):
         for x in nodes or []:
             n = make_node(x.get("id"), x.get("title"), x.get("description") or x.get("desc"), x.get("deps"),
                           x.get("agent"), x.get("spawn") or {k: x[k] for k in SPAWN_KEYS if k in x},
-                          x.get("spec"), x.get("retries") or 0, x.get("artifacts"))
+                          x.get("spec"), x.get("retries") or 0, x.get("artifacts"), x.get("exclusive"))
             if n["id"] in g["nodes"]:
                 die(f"two tasks are named {n['id']!r}")
             node_log(n, "pending", "created")
@@ -3285,44 +3401,89 @@ def node_brief(g, n):
     return "\n".join(lines)
 
 
-def dag_advance(gid, only=None):
-    """Brief the agent of every task that is ready, in a graph whose autopilot is on.
-    With `only`, brief that one task now, whether autopilot is on or not."""
-    todo = []
+def notify_ready_for_lead(g, n):
+    out = graph_lead_out()
+    # The same node keeps its identity after its inbox event moves to read/.
+    name = f"{g['id']}.{n['id']}.{n.get('created', 0)}.json"
+    if not (out / name).exists() and not (out / "read" / name).exists():
+        ev = dict(kind="dag", agent="lead", project=PROJECT, ts=time.time(), graph=g["id"], node=n["id"],
+                  status="ready", text=f"{n['title']}: ready for the lead")
+        atomic_write(out / name, json.dumps(ev, indent=2))
 
-    def pick(g):
-        if not g.get("autopilot") and not only:
-            return
-        busy = set() if only else {n.get("agent") for n in g["nodes"].values() if n.get("status") == "running"}
-        for n in g["nodes"].values():
-            if only and n["id"] != only:
+
+def reserve_graph_tasks(gid, only):
+    with graph_lock():
+        graphs = all_graphs()
+        creates_agents = autopilot_creates_agents(project_info())
+        agents = {a["name"] for a in all_agents()}
+        running, ready = [], []
+        for g in graphs:
+            for n in g["nodes"].values():
+                state = node_state(g, n)
+                who = n.get("agent")
+                if state == "running":
+                    running.append(n)
+                if state != "ready" or not who:
+                    continue
+                if who == "lead":
+                    notify_ready_for_lead(g, n)
+                elif who not in RESERVED and (who in agents or creates_agents):
+                    if g.get("autopilot") or (only and g["id"] == gid and n["id"] == only):
+                        ready.append((g, n))
+        if any(n.get("exclusive") for n in running):
+            return [], creates_agents
+        exclusive = next(((g, n) for g, n in ready if n.get("exclusive")), None)
+        if exclusive:
+            ready = [] if running else [exclusive]
+        if only:
+            ready = [(g, n) for g, n in ready if g["id"] == gid and n["id"] == only]
+
+        busy = {n.get("agent") for n in running}
+        todo, changed = [], {}
+        for g, n in ready:
+            who = n["agent"]
+            if who in busy:
                 continue
-            if node_state(g, n) == "ready" and n.get("agent") and n["agent"] not in busy:
-                busy.add(n["agent"])        # one task at a time per agent; the next follows its report
-                n.update(status="running", started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
-                n.pop("error", None)
-                node_log(n, "running", f"briefed {n['agent']}", by=actor() if only else "autopilot")
-                todo.append(n["id"])
-    try:
-        graph_edit(gid, pick)
-    except (SystemExit, TimeoutError):
-        return []
-    g = load_graph(gid)
-    for nid in todo:
-        n = g["nodes"][nid]
+            busy.add(who)
+            n.update(status="running", started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
+            n.pop("error", None)
+            node_log(n, "running", f"briefed {who}", by=actor() if only else "autopilot")
+            changed[g["id"]] = g
+            todo.append((g, n))
+        for g in changed.values():
+            save_graph(g)
+        return todo, creates_agents
+
+
+def dag_advance(gid=None, only=None):
+    """Schedule across the project. Return the tasks briefed in the caller's graph."""
+    todo, creates_agents = reserve_graph_tasks(gid, only)
+    started = []
+    for g, n in todo:
+        nid, graph = n["id"], g["id"]
         context = [dict(label=f"Result of task {d} ({g['nodes'][d].get('title', d)})", text=g["nodes"][d]["result"])
                    for d in n.get("deps") or [] if (g["nodes"].get(d) or {}).get("result")]
-        ref = dict(graph=gid, id=nid)
+        ref = dict(graph=graph, id=nid)
         try:
             if (agent_dir(n["agent"]) / "agent.json").exists():
                 enqueue(n["agent"], node_brief(g, n), context=context, node=ref, artifacts=n.get("artifacts"))
                 start_runner(n["agent"])
-            else:
+            elif creates_agents and autopilot_creates_agents(project_info()):
                 sp = dict(n.get("spawn") or {})
                 if sp.get("worktree") is True:
                     sp["worktree"] = ""
                 create_agent(n["agent"], node_brief(g, n), context=context, node=ref, artifacts=n.get("artifacts"), **sp)
-        except SystemExit as e:
+            else:
+                def unreserve(current):
+                    task = current["nodes"][nid]
+                    if task.get("status") == "running" and task.get("started") == n["started"]:
+                        task.update(status="pending", started=None, attempts=task["attempts"] - 1)
+                        node_log(task, "pending", "agent unavailable", by="autopilot")
+                graph_edit(graph, unreserve)
+                continue
+            if graph == gid:
+                started.append(nid)
+        except (SystemExit, OSError) as e:
             why = getattr(e, "msg", "") or "could not brief the agent"
 
             def fail(g2, nid=nid, why=why):
@@ -3330,8 +3491,8 @@ def dag_advance(gid, only=None):
                 if n2:
                     n2.update(status="failed", error=why, ended=time.time())
                     node_log(n2, "failed", why, by="autopilot")
-            graph_edit(gid, fail)
-    return todo
+            graph_edit(graph, fail)
+    return started
 
 
 def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None):
@@ -3378,8 +3539,13 @@ def dag_show_text(v):
         deps = f"  after {', '.join(n['deps'])}" if n.get("deps") else ""
         who = f"  @{n['agent']}" if n.get("agent") else ""
         spec = f"  spec:{n['spec']}" if n.get("spec") else ""
-        lines.append(f"  {n['state']:<8} {n['id']:<26} {n['title'][:56]}{who}{deps}{spec}")
+        lines.append(f"  {n['state']:<8} {n['id']:<26} {n['title'][:56]}{who}{deps}{spec}{dag_node_labels(n)}")
     return "\n".join(lines)
+
+
+def dag_node_labels(n):
+    labels = [n.get("ready_note"), "exclusive" if n.get("exclusive") else None]
+    return "".join(f" · {label}" for label in labels if label)
 
 
 def cmd_dag(args):
@@ -3419,16 +3585,18 @@ def cmd_dag(args):
         g = graph_create(gid, title or "", args.auto_accept, nodes)
         print(f"work graph {gid} created with {len(g['nodes'])} task(s). Add tasks with: team dag add NODE --title ... "
               f"[--dep NODE] [--agent NAME]; start it with: team dag start" + ("" if gid == "main" else f" -g {gid}"))
+        dag_advance()
         return
     if act == "show":
         g = load_graph(gid)
         if names:
             n = g["nodes"].get(names[0]) or die(f"no task {names[0]!r} in graph {gid}")
-            n = dict(n, state=node_state(g, n))
+            n = graph_node_view(g, n, {a["name"] for a in all_agents()}, autopilot_creates_agents(project_info()))
             if args.json:
                 print(json.dumps(n, indent=2))
                 return
-            print(f"{n['id']} · {n['title']} · {n['state']}" + (f" · @{n['agent']}" if n.get("agent") else ""))
+            print(f"{n['id']} · {n['title']} · {n['state']}{dag_node_labels(n)}"
+                  + (f" · @{n['agent']}" if n.get("agent") else ""))
             for k, label in (("deps", "after"), ("spec", "spec change"), ("description", "what"), ("error", "error"), ("result", "result")):
                 if n.get(k):
                     v = ", ".join(n[k]) if isinstance(n[k], list) else n[k]
@@ -3441,14 +3609,18 @@ def cmd_dag(args):
         return
     if act == "next":
         me_ = os.environ.get("TEAM_AGENT") or getattr(args, "as_agent", None)
+        agents = {a["name"] for a in all_agents()}
+        creates_agents = autopilot_creates_agents(project_info())
         found = False
         for g in ([load_graph(gid)] if args.graph else all_graphs()):
             for n in g["nodes"].values():
-                s = node_state(g, n)
+                v = graph_node_view(g, n, agents, creates_agents)
+                s = v["state"]
                 mine = not me_ or n.get("agent") in ("", None, me_)
                 if mine and (s == "ready" or (s == "running" and me_ and n.get("agent") == me_)):
                     found = True
-                    print(f"{g['id']}/{n['id']:<24} {s:<8} {n['title'][:60]}" + (f"  @{n['agent']}" if n.get("agent") else "  (nobody has it)"))
+                    who = f"  @{n['agent']}" if n.get("agent") else "  (nobody has it)"
+                    print(f"{g['id']}/{n['id']:<24} {s:<8} {n['title'][:60]}{who}{dag_node_labels(v)}")
         if not found:
             print("nothing is ready" + (" for you" if me_ else "") + " right now")
         return
@@ -3456,6 +3628,7 @@ def cmd_dag(args):
         graph_edit(gid, lambda g: g.update(autopilot=act == "start"))
         if act == "pause":
             print(f"autopilot of {gid} is off: running tasks finish, nothing new is briefed")
+            dag_advance()
             return
         g = load_graph(gid)
         loose = [n["id"] for n in g["nodes"].values() if not n.get("agent") and n.get("status") == "pending"]
@@ -3472,7 +3645,7 @@ def cmd_dag(args):
             if nid in g["nodes"]:
                 die(f"graph {gid} already has a task {nid!r}")
             n = make_node(nid, args.title, desc, args.dep, args.agent, spawn, args.spec, args.retries or 0,
-                          getattr(args, "artifact", None))
+                          args.artifact, args.exclusive)
             node_log(n, "pending", "created")
             g["nodes"][nid] = n
             graph_check(g)
@@ -3516,6 +3689,8 @@ def cmd_dag(args):
         return
     if act in ("set", "done", "retry", "skip", "claim"):
         nid = one()
+        if args.exclusive is not None and not isinstance(args.exclusive, bool):
+            die(f"task {nid}: exclusive must be a boolean")
         status = {"done": "done", "retry": "pending", "skip": "skipped", "claim": "running"}.get(act, args.status)
         if status and status not in NODE_STATUS:
             die(f"a task's status is one of: {', '.join(NODE_STATUS)}")
@@ -3540,6 +3715,11 @@ def cmd_dag(args):
                 n["description"] = args.desc
             if args.retries is not None:
                 n["retries"] = args.retries
+            if act == "set" and args.exclusive is not None:
+                if args.exclusive:
+                    n["exclusive"] = True
+                else:
+                    n.pop("exclusive", None)
             if status and status != n.get("status"):
                 n["status"] = status
                 if status == "running":
@@ -3568,18 +3748,22 @@ def cmd_status(args):
     """One screen for the lead: who is doing what, what waits on it, where the specs and graphs stand."""
     p = project_info()
     ags = all_agents()
-    states, running = {}, []
+    states, running, groups = {}, [], {}
     for a in ags:
         s, label = state_of(a, show_quiet=True)
         states[s] = states.get(s, 0) + 1
         if s == "running":
             running.append((a["name"], label))
+            group = a.get("group") or ""
+            groups[group] = groups.get(group, 0) + 1
     words = dict(running="working", starting="starting", waiting="waiting on you", pending="message pending",
                  failed="failed", stopped="stopped", idle="idle")
     print(f"{p.get('name', PROJECT)} · {p.get('root', '')}")
     print(f"Agents: {len(ags)}" + "".join(f" · {n} {words.get(s, s)}" for s, n in sorted(states.items(), key=lambda x: -x[1])))
     for name, label in running:
         print(f"  {name}: {label}")
+    for group, cap in sorted((p.get("group_caps") or {}).items()):
+        print(f"Group {group}: {groups.get(group, 0)}/{cap} running")
     for a in ags:
         for q, ev in sorted(open_questions(a["name"]).items()):
             print(f"  question {a['name']} {q}: {ev['text'][:110]}")
@@ -4528,7 +4712,7 @@ def _ns(**kw):
     """The arguments a command reads, as the command line would give them, with tool values on top."""
     base = dict(file=None, text=None, raw=None, as_agent=None, json=False, note=None, names=[], graph=None,
                 title=None, desc=None, dep=None, agent=None, spec=None, retries=None, status=None, result=None,
-                auto_accept=False, from_spec=None, type=None, why=None, what=None, capability=None, task=None,
+                auto_accept=False, exclusive=None, from_spec=None, type=None, why=None, what=None, capability=None, task=None,
                 assign=None, undo=False, requirements=None, peek=False, add_dir=None, mcp=None, context=None,
                 context_from=None, image=None, wait=0, turn=None, all=False, verbose=False)
     base.update({k: None for k in SPAWN_KEYS})
@@ -4558,7 +4742,8 @@ def mcp_tools():
     node_item = {"type": "object", "properties": dict(
         id=S("Task id: lowercase letters, digits, dashes."), title=S("What the task is, one line."),
         description=S("The brief its agent gets."), deps=A("Ids of the tasks that must be done first."),
-        agent=S("Agent that does it; created from the run options if it does not exist yet."),
+        agent=S("Agent that does it, or lead for work the lead handles."),
+        exclusive=B("Wait for the project's other graph tasks to finish and run alone."),
         spec=S("OpenSpec change it implements."), retries=I("Times to retry a failed turn."),
         artifacts=A("Artifacts its agent gets with the brief: ids, or paths."), **run_as), "required": ["id", "title"]}
     g = lambda a: a.get("graph") or "main"
@@ -4650,14 +4835,15 @@ def mcp_tools():
           dict(node_item["properties"], graph=G), ["id", "title"],
           lambda a: (cmd_dag, _ns(action="add", graph=g(a), names=[a["id"]], title=a["title"], desc=a.get("description"),
                                   dep=a.get("deps"), agent=a.get("agent"), spec=a.get("spec"), retries=a.get("retries"),
-                                  artifact=a.get("artifacts"), **spawn_of(a)))),
+                                  artifact=a.get("artifacts"), exclusive=a.get("exclusive"), **spawn_of(a)))),
         T("dag_update_node", "both", "Say where a task stands, or change it. An agent uses blocked or failed with a note; "
           "the lead uses done (accept), pending (retry) or skipped.",
           dict(node=S("Task id."), status=S("New status.", enum=list(NODE_STATUS)), note=S("A line for the task's history."),
                result=S("What came out of it."), agent=S("Agent that does it."), title=S("New title."),
-               description=S("New brief."), graph=G), ["node"],
+               description=S("New brief."), exclusive=B("Set or clear exclusive scheduling."), graph=G), ["node"],
           lambda a: (cmd_dag, _ns(action="set", graph=g(a), names=[a["node"]], status=a.get("status"), note=a.get("note"),
-                                  result=a.get("result"), agent=a.get("agent"), title=a.get("title"), desc=a.get("description")))),
+                                  result=a.get("result"), agent=a.get("agent"), title=a.get("title"), desc=a.get("description"),
+                                  exclusive=a.get("exclusive")))),
         T("dag_link", "both", "Make task `to` depend on task `from` (or remove that dependency).",
           {"from": S("Task that must be done first."), "to": S("Task that waits for it."), "remove": B("true to remove it."), "graph": G},
           ["from", "to"],
@@ -4679,6 +4865,11 @@ def mcp_tools():
         T("dag_remove_node", "lead", "Remove a task from a graph.", dict(node=S("Task id."), graph=G), ["node"],
           lambda a: (cmd_dag, _ns(action="rm", graph=g(a), names=[a["node"]]))),
         # ---- the lead running the team
+        T("team_project_scheduling", "lead", "Show or change the project's autopilot agent creation and group turn caps.",
+          dict(autopilot_creates_agents=B("Whether autopilot may create missing agents."),
+               group_caps={"type": "object", "description": "Group names mapped to caps. Zero removes a cap.",
+                           "additionalProperties": {"type": "integer", "minimum": 0}}), [],
+          lambda a: (cmd_project_scheduling, _ns(creates_agents=a.get("autopilot_creates_agents"), group_caps=a.get("group_caps")))),
         T("team_guide", "lead", "How to lead a team with these tools: the loop, briefs, specs, work graphs, artifacts, the "
           "owner's dashboard, what to do when something goes wrong. Read it once before you orchestrate.", {}, [],
           lambda a: (lambda ns: print(skill_text()), _ns())),
@@ -4747,6 +4938,8 @@ def _dag_create_tool(ns):
     print(f"work graph {ns.graph} created with {len(grp['nodes'])} task(s)")
     if ns.start:
         cmd_dag(_ns(action="start", graph=ns.graph))
+    else:
+        dag_advance()
 
 
 def mcp_run(fn, ns, delivery_agent=None):
@@ -5069,11 +5262,8 @@ def agent_sig(name):
 
 
 def team_sig():
-    own = PROJECTS / PROJECT / "owner" / "out"
-    try:
-        said = tuple(sorted(os.listdir(own))) + tuple(sorted(os.listdir(own / "read")) if (own / "read").is_dir() else ())
-    except OSError:
-        said = ()
+    said = tuple(sorted(str(f) for out in (PROJECTS / PROJECT / "owner" / "out", graph_lead_out())
+                        for d in (out, out / "read") for f in d.glob("*.json")))
     asks = []
     for f in list(requests_dir().glob("R*.json")) + [PROJECTS / PROJECT / "policy.json"]:
         try:
@@ -5439,6 +5629,13 @@ def cli_parser():
     s.add_argument("--default-antigravity-model", help="set: model for new Antigravity agents when the lead names none")
     s.add_argument("--default-effort", choices=EFFORTS)
     s.add_argument("--max-running", type=int, help="set: how many agents may run a turn at once")
+    creation = s.add_mutually_exclusive_group()
+    creation.add_argument("--autopilot-creates-agents", nargs="?", const=True, type=on_off,
+                          help="set: whether autopilot creates missing agents (on or off, default on)")
+    creation.add_argument("--no-autopilot-creates-agents", action="store_false", dest="autopilot_creates_agents")
+    s.set_defaults(autopilot_creates_agents=None)
+    s.add_argument("--group-cap", action="append", metavar="NAME=N",
+                   help="set: cap concurrent turns in a group (repeatable, 0 removes a cap)")
     s.add_argument("--token-budget", type=int, help="set: stop starting turns once the project has used this many tokens (0: no limit)")
     s.add_argument("--turn-timeout", type=float, help="set: stop a turn that runs longer than this many minutes (0: no limit)")
     s.add_argument("--openspec-dir", help="set: the OpenSpec folder, relative to the project root (default: openspec)")
@@ -5603,6 +5800,8 @@ def cli_parser():
     s.add_argument("--note")
     s.add_argument("--result")
     s.add_argument("--auto-accept", action="store_true", help="new: a finished turn makes its task done without the lead's check")
+    s.add_argument("--exclusive", action=argparse.BooleanOptionalAction,
+                   help="add/set: run this task alone across the project's work graphs")
     s.add_argument("--from-spec", metavar="CHANGE", help="new: one task per task group of this OpenSpec change")
     s.add_argument("--json", action="store_true")
     s.add_argument("--as", dest="as_agent")

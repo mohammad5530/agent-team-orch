@@ -332,6 +332,8 @@ export interface GraphNode {
   spawn?: Record<string, string | number | boolean>;
   /** It should be running, but its agent's process is gone. */
   stalled?: boolean;
+  exclusive?: boolean;
+  ready_note?: string;
   history?: { ts: number; by: string; status: string; note?: string }[];
 }
 
