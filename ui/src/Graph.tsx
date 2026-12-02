@@ -235,6 +235,16 @@ function Detail({ g, n, project, now, scope, pick, openSpec, close }: { g: Graph
         {n.exclusive && <Badge tone="neutral">Exclusive</Badge>}
         <span className="text-muted-foreground">{n.ready_note ?? s.hint}</span>
       </div>
+      {n.harness && (
+        <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+          <Badge variant="outline">Round {n.harness.round}</Badge>
+          {Object.entries(n.harness.verdicts).map(([gate, v]) => (
+            <Badge key={gate} variant="outline" title={`Round ${v.round}, HEAD ${v.head}`}>
+              {gate} · {v.verdict} · round {v.round}
+            </Badge>
+          ))}
+        </div>
+      )}
 
       {n.stalled && (
         <p role="alert" className="m-0 rounded-xl bg-amber-500/10 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-amber-800 dark:text-amber-300">
@@ -437,8 +447,8 @@ export function GraphView({ project, graphs, item, scope, open, openSpec, now }:
         <Badge tone={g.autopilot ? "info" : "neutral"} dot title={g.autopilot ? "Ready tasks are briefed to their agents by themselves" : `Nothing starts by itself. Turn it on with: team -p ${project} dag start`}>
           Autopilot {g.autopilot ? "on" : "off"}
         </Badge>
-        <Badge variant="outline" title={g.auto_accept ? "A finished turn makes its task done" : "A finished turn waits to be accepted, here or with team dag done"}>
-          {g.auto_accept ? "Turns count as done" : "Each task is checked"}
+        <Badge variant="outline" title={g.accept === "harness" ? "Valid harness reports move tasks forward" : g.auto_accept ? "A finished turn makes its task done" : "A finished turn waits to be accepted, here or with team dag done"}>
+          {g.accept === "harness" ? "Harness reports" : g.auto_accept ? "Turns count as done" : "Each task is checked"}
         </Badge>
         {scope.controls && (
           <Button size="sm" variant={g.autopilot ? "secondary" : "primary"} loading={pilot.busy === "dag_autopilot"} onClick={() => pilot.run("dag_autopilot", { graph: g.id, on: !g.autopilot })} title={g.autopilot ? "Running tasks finish; nothing new is briefed" : "Brief every ready task's agent now, and each next one as it becomes ready"}>

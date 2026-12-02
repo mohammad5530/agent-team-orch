@@ -340,7 +340,7 @@ the agent that does it and, optionally, the change it implements and the
 artifacts it needs. The default graph is `main`; `-g ID` names another.
 
 ```bash
-team dag new [-g ID] --title T [--auto-accept] [--file graph.json | --from-spec CHANGE]
+team dag new [-g ID] --title T [--auto-accept] [--accept harness] [--file graph.json | --from-spec CHANGE]
 team dag add NODE --title T [--desc TEXT | --file BRIEF.md] [--dep NODE]... [--agent NAME] [--spec CHANGE] [--exclusive]
              [--artifact ID]... [--retries N] [--backend B --model M --effort E --sandbox S --role R --worktree]
 team dag link FROM TO | unlink FROM TO | rm NODE
@@ -348,6 +348,7 @@ team dag show [NODE] | list | next
 team dag start | pause                          # autopilot
 team dag done NODE | retry NODE [--note TEXT] | skip NODE
 team dag set NODE [--status S] [--agent NAME] [--note TEXT] [--result TEXT] [--exclusive | --no-exclusive]
+team dag set --accept harness|manual [-g ID]
 ```
 
 - **Autopilot** briefs each task that is ready (everything it depends on
@@ -368,6 +369,20 @@ team dag set NODE [--status S] [--agent NAME] [--note TEXT] [--result TEXT] [--e
   `team dag retry NODE --note "what is wrong"`, which briefs its agent
   again with your note. A graph created with `--auto-accept` skips the
   check. A failed turn makes the task `failed` (after `--retries N`).
+- Use `--accept harness` or `accept: "harness"` in graph JSON or
+  `dag_create` for the harness review loop. Use `dag_set_accept` or
+  `team dag set --accept harness` on an existing graph. Harness mode
+  accepts the prescribed READY, VERDICT and FACTS blocks at turn end.
+  Builders use the READY header with their full HEAD. Fidelity and
+  quality reviewers must name their gate, package and current build HEAD.
+  A missing or invalid block waits for the lead. Set the mode to
+  `manual` to restore the graph's `auto_accept` behavior.
+- On conditions, the builder receives the verdict and reports a new
+  READY from the same branch. Each gate with a prior verdict reviews the
+  changes since its own previous HEAD. The merge can move forward when
+  both gates approve the new HEAD. A second round of conditions or any
+  return blocks the package for the lead. `dag show` and the graph task
+  details show the round and latest gate verdicts.
 - States: waiting, ready, running, review, done, failed, blocked, skipped.
   Agents report `blocked` themselves with a note; `skip` leaves a task out
   and lets its dependents start.

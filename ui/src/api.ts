@@ -334,6 +334,10 @@ export interface GraphNode {
   stalled?: boolean;
   exclusive?: boolean;
   ready_note?: string;
+  harness?: {
+    round: number;
+    verdicts: Record<string, { verdict: "approve" | "conditions" | "return"; round: number; head: string }>;
+  };
   history?: { ts: number; by: string; status: string; note?: string }[];
 }
 
@@ -346,6 +350,7 @@ export interface Graph {
   autopilot: boolean;
   /** A finished turn makes its task done without the lead's check. */
   auto_accept: boolean;
+  accept?: "harness" | null;
   nodes: GraphNode[];
   counts: Partial<Record<NodeState, number>>;
   total: number;
