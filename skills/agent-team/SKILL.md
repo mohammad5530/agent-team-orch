@@ -86,6 +86,8 @@ owner may have acted, since you last looked.
      result. Use `team answer server-1 Q2 "..." --later` or
      `team_answer` with `later: true` to record an answer without starting
      a turn. It will also ride along with the next message that starts a turn.
+     If the question ID is closed or unknown, the command lists the agent's
+     open question IDs.
    - A finished turn: the report is printed. **A report is not proof.**
      Run the check it names, read the diff, open the output. Then
      `team send server-1 "next piece, or the fix list"` (same thread, full
@@ -386,7 +388,8 @@ team dag set --accept harness|manual [-g ID]
   agent fixed its block or the tool's parser changed: conditions send the
   build back, approvals move the merge on, anything still invalid stays. Set the mode to
   `manual` to restore the graph's `auto_accept` behavior.
-- On conditions, the builder receives the verdict and reports a new
+- `team dag show NODE --json` returns the full saved task result.
+- On conditions, the builder receives the full verdict and reports a new
   READY from the same branch. Each gate with a prior verdict reviews the
   changes since its own previous HEAD. The merge can move forward when
   both gates approve the new HEAD. A second round of conditions or any

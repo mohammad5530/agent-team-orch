@@ -1779,13 +1779,18 @@ def cmd_broadcast(args):
 def cmd_answer(args):
     name = args.name
     load_agent(name)
-    qid = args.qid.upper()
-    if qid not in questions(name):
-        die(f"{name} has no question {qid} (open: {', '.join(sorted(open_questions(name))) or 'none'})")
+    qid = args.qid.strip().upper()
+    if qid.isdigit():                       # "12" means Q12
+        qid = f"Q{qid}"
     text = text_arg(args)
     answer = agent_dir(name) / "answers" / f"{qid}.json"
     later = getattr(args, "later", False)
     with delivery_lock(name):
+        open_ids = sorted(open_questions(name))
+        if qid not in open_ids:
+            diagnostic("runner", "answer refused", agent=name, reason="question is not open",
+                       qid=qid if re.fullmatch(r"Q[0-9]+", qid) else None, open_ids=open_ids)
+            die(f"{name} has no open question {qid} (open: {', '.join(open_ids) or 'none'})")
         for f in pending(name):
             if (read_json(f) or {}).get("qid") == qid:
                 archive_message(f, "superseded")
@@ -1793,6 +1798,7 @@ def cmd_answer(args):
         answer.with_suffix(".consumed").unlink(missing_ok=True)
         if not later:
             enqueue(name, text, qid=qid)
+    diagnostic("runner", "answer recorded", agent=name, qid=qid, later=later)
     if later:
         print(f"answer to {qid} recorded for {name} without waking it")
         return
@@ -3994,7 +4000,7 @@ def harness_accept_review(g, n, report, res):
     round_number = state.setdefault("round", 1)
     gate = verdict["gate"]
     decision = verdict["verdict"]
-    state.setdefault("verdicts", {})[gate] = dict(verdict, round=round_number, report=report[:8000])
+    state.setdefault("verdicts", {})[gate] = dict(verdict, round=round_number, report=report)
     note = f"{gate} verdict {decision} at {verdict['head']} (round {round_number})"
     if decision == "approve":
         return "done", note
@@ -4042,7 +4048,7 @@ def record_task_result(g, nid, agent, status, report, turn, error, breaches, att
     result = submitted or report
     if n.get("status") != "running":         # the agent or the lead already moved it
         if result and not n.get("result"):
-            n["result"] = result[:8000]
+            n["result"] = result
         return
     n["ended"] = time.time()
     if status == "ok" and harness and not breaches:
@@ -4057,11 +4063,12 @@ def record_task_result(g, nid, agent, status, report, turn, error, breaches, att
         n["status"], n["error"] = "failed", (error or f"the turn was {status}")[:1500]
         note = n["error"]
     if harness or result:
-        n["result"] = (result or "")[:8000]
+        n["result"] = result or ""
     node_log(n, n["status"], note, by=agent)
     res["note"] = note
     left = [x for x in g["nodes"].values() if x.get("status") not in ("done", "skipped")]
-    res.update(status=n["status"], title=n.get("title") or nid, left=len(left), total=len(g["nodes"]))
+    res.update(status=n["status"], title=n.get("title") or nid, left=len(left), total=len(g["nodes"]),
+               result_chars=len(result or ""))
 
 
 def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None, attempt=None, advance=True):
@@ -4084,7 +4091,7 @@ def log_task_attachment(gid, nid, name, turn, res):
     if res["status"] == "failed":
         note = "turn failed"
     diagnostic("dag", "task report attached", graph=gid, task=nid, agent=name, turn=turn,
-               outcome=res["status"], note=note)
+               outcome=res["status"], note=note, result_chars=res["result_chars"])
 
 DAG_STATE_ORDER = ("running", "review", "ready", "failed", "blocked", "waiting", "done", "skipped")
 
@@ -4361,7 +4368,7 @@ def cmd_dag(args):
                 if resumes:
                     n.update(status="running", ended=None)
                     node_log(n, "running", args.note or "resumed after a self-set block")
-                n["harness_report"] = args.result[:8000]
+                n["harness_report"] = args.result
                 res["submitted"] = True
                 return
             if act == "claim":
@@ -5598,7 +5605,8 @@ def mcp_tools():
         T("team_broadcast", "lead", "Send the same message to every agent, or to one group.",
           dict(text=S("The message."), group=S("Only this group.")), ["text"],
           lambda a: (cmd_broadcast, _ns(raw=a["text"], group=a.get("group")))),
-        T("team_answer", "lead", "Answer a question an agent asked. Use later to record an answer without waking the agent.",
+        T("team_answer", "lead", "Answer an open question. If the id is closed or unknown, lists the agent's open ids. "
+          "Use later to record an answer without waking the agent.",
           dict(name=S("Agent name."), qid=S("Question id, such as Q2."), text=S("The answer."),
                later=B("Deliver with the next team call or message, without starting a turn.")), ["name", "qid", "text"],
           lambda a: (cmd_answer, _ns(name=a["name"], qid=a["qid"], raw=a["text"], later=bool(a.get("later"))))),

@@ -110,6 +110,31 @@ class LoggingTests(unittest.TestCase):
         self.assertEqual(self.node("reading")["status"], "done")
         self.assertEqual(self.node("reading")["result"], "FACTS: 2")
 
+    def test_answer_refuses_closed_and_unknown_ids(self):
+        name = self.agent["name"]
+        for qid in ("Q7", "Q8"):
+            team.emit(name, "question", qid=qid, text="Fixture question")
+        self.assertIn("answer to Q7 recorded", self.cli("answer", name, "q7", "Original answer", "--later"))
+        for qid in ("Q7", "Q99"):
+            with self.subTest(qid=qid), self.assertRaises(subprocess.CalledProcessError) as err:
+                self.cli("answer", name, qid, "Replacement answer")
+            self.assertEqual(err.exception.returncode, 2)
+            self.assertIn(f"has no open question {qid} (open: Q8)", err.exception.stderr)
+        answers = team.agent_dir(name) / "answers"
+        self.assertEqual(team.read_json(answers / "Q7.json")["text"], "Original answer")
+        self.assertFalse((answers / "Q99.json").exists())
+        self.assertEqual(set(team.open_questions(name)), {"Q8"})
+        self.assertEqual(team.pending(name), [])
+        rpc = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(
+            name="team_answer", arguments=dict(name=name, qid="Q7", text="Replacement answer")))
+        reply = json.loads(self.cli("mcp", input=json.dumps(rpc) + "\n"))["result"]
+        self.assertTrue(reply["isError"])
+        self.assertIn("open: Q8", reply["content"][0]["text"])
+        log = self.cli("logs", "runner")
+        self.assertIn("answer refused", log)
+        self.assertNotIn("Original answer", log)
+        self.assertNotIn("Replacement answer", log)
+
     def test_reaccept_accepts_names_before_and_after_graph_option(self):
         self.graph(dict(id="one", agent=self.agent["name"]), dict(id="two", agent=self.agent["name"]))
         def reset(g):
@@ -153,6 +178,41 @@ class LoggingTests(unittest.TestCase):
         self.assertIn(f"accepted READY at {head}", log)
         self.assertIn(f"fidelity verdict approve at {head}", log)
         self.assertIn(f"quality verdict approve at {head}", log)
+
+    def test_full_harness_verdict_is_stored_and_delivered(self):
+        builder, reviewer = "agy-docs-1", "review-1"
+        team.save_agent(dict(self.agent, name=builder))
+        self.agent = dict(self.agent, name=reviewer)
+        team.save_agent(self.agent)
+        self.graph(dict(id="docs", agent=builder), dict(id="fidelity", agent=reviewer, deps=["docs"]))
+        head, base = "1" * 40, "2" * 40
+        ready = (f"READY: WP-docs-001\nREPO: core\nBRANCH: docs\nHEAD: {head}\nBASE: {base}\n"
+                 "HANDOFF: work/handoffs/WP-docs-001.md\nCHECKS: fixture -> passed")
+        self.running("docs", builder)
+        team.dag_turn_done("main", "docs", builder, "ok", ready, 1)
+        header = f"VERDICT: conditions\nGATE: fidelity\nPACKAGE: WP-docs-001\nHEAD: {head}\nBASE: {base}\n"
+        last_condition = "\nC2. Keep the compatibility condition at the end."
+        verdict = header + "x" * (16_000 - len(header) - len(last_condition)) + last_condition
+        self.running("fidelity", reviewer)
+        team.enqueue(reviewer, "Review docs", node=dict(graph="main", id="fidelity", attempt=1))
+        self.assertEqual(self.run_stub("dag", "set", "fidelity", "--status", "done", "--result", verdict), "ok")
+
+        task = json.loads(self.cli("dag", "show", "fidelity", "--json"))
+        graph = json.loads(self.cli("dag", "show", "--json"))
+        self.assertEqual(self.node("fidelity")["result"], verdict)
+        self.assertEqual(task["result"], verdict)
+        self.assertEqual(next(n for n in graph["nodes"] if n["id"] == "fidelity")["result"], verdict)
+
+        team.graph_edit("main", lambda graph: graph.update(autopilot=True))
+        with patch("team.start_runner"):
+            self.assertEqual(team.dag_advance("main"), ["docs"])
+        _, msgs, _ = team.next_turn_messages(builder)
+        self.assertEqual(msgs[0]["context"][0]["text"], verdict)
+        self.assertIn(last_condition, team.message_block(msgs, {}))
+        log = self.cli("logs", "dag")
+        self.assertIn("fidelity verdict conditions", log)
+        self.assertIn('"result_chars": 16000', log)
+        self.assertNotIn(last_condition.strip(), log)
 
     def test_group_wait_label_and_runner_events(self):
         adir = team.agent_dir(self.agent["name"])
