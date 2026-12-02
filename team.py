@@ -61,11 +61,12 @@ Specs (OpenSpec, in the project's openspec/ folder; the lead and agents both use
   team spec retire ID --note TEXT              lead or owner removes the change from the board without merging
 
 Work graphs (a DAG of tasks with dependencies; -g GRAPH, default "main")
-  team dag new [--title T] [--auto-accept] [--file GRAPH.json | --from-spec CHANGE]
+  team dag new [--title T] [--auto-accept] [--accept harness] [--file GRAPH.json | --from-spec CHANGE]
   team dag add NODE --title T [--desc TEXT] [--dep NODE]... [--agent NAME] [--spec CHANGE] [--exclusive]
                [--backend B --model M --effort E --sandbox S --role R --cwd DIR] [--retries N]
   team dag link FROM TO | unlink FROM TO | rm NODE | show | list | next
   team dag set NODE [--status S] [--note TEXT] [--result TEXT] [--agent NAME] [--exclusive | --no-exclusive]
+  team dag set --accept harness|manual          set the graph's report acceptance mode
   team dag done NODE | retry NODE | skip NODE | claim NODE
   team dag start | pause                       autopilot: brief each task's agent when its
                                                dependencies are done; a finished turn moves it on
@@ -1426,7 +1427,8 @@ def run_turn(name, files, msgs, answer_receipts=()):
         nd = m.get("node") or {}
         if nd.get("graph") and nd.get("id"):
             try:
-                dag_turn_done(nd["graph"], nd["id"], name, status, last_msg, n, st["error"], breaches)
+                dag_turn_done(nd["graph"], nd["id"], name, status, last_msg, n, st["error"], breaches,
+                              attempt=nd.get("attempt"))
             except Exception as e:
                 print(f"work graph {nd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
     return status
@@ -3262,8 +3264,16 @@ def node_state(g, n):
     s = n.get("status") or "pending"
     if s != "pending":
         return s
+    harness = g.get("accept") == "harness"
+    rework = (n.get("harness") or {}).get("rework") if harness else None
+    if rework and any((g["nodes"].get(r) or {}).get("status") == "running" for r in rework["reviews"]):
+        return "waiting"
     deps = [g["nodes"].get(d) for d in n.get("deps") or []]
-    return "ready" if all(d and d.get("status") in ("done", "skipped") for d in deps) else "waiting"
+    if not all(d and d.get("status") in ("done", "skipped") for d in deps):
+        return "waiting"
+    if harness and n.get("agent") == "lead" and not harness_merge_ready(g, deps):
+        return "waiting"
+    return "ready"
 
 
 def node_log(n, what, note="", by=None):
@@ -3288,6 +3298,12 @@ def graph_cycle(nodes):
 
 def graph_node_view(g, n, agents, creates_agents):
     v = dict(n, state=node_state(g, n))
+    v.pop("harness", None)
+    v.pop("harness_report", None)
+    if g.get("accept") == "harness":
+        summary = harness_summary(g, n)
+        if summary:
+            v["harness"] = summary
     if v["state"] == "ready":
         if n.get("agent") == "lead":
             v["ready_note"] = "ready for the lead"
@@ -3311,7 +3327,7 @@ def graph_view(g, full=False):
             v["history"] = (n.get("history") or [])[-12:]
         nodes.append(v)
     return dict(id=g["id"], title=g.get("title") or g["id"], created=g.get("created"), updated=g.get("updated"),
-                autopilot=bool(g.get("autopilot")), auto_accept=bool(g.get("auto_accept")), nodes=nodes,
+                autopilot=bool(g.get("autopilot")), auto_accept=bool(g.get("auto_accept")), accept=g.get("accept"), nodes=nodes,
                 counts=counts, total=len(nodes), done=counts.get("done", 0) + counts.get("skipped", 0))
 
 
@@ -3367,7 +3383,16 @@ def graph_check(g):
         die("that would make a cycle between: " + ", ".join(loop))
 
 
-def graph_create(gid, title="", auto_accept=False, nodes=()):
+def graph_accept_mode(g, mode):
+    if mode == "harness":
+        g["accept"] = mode
+    elif mode == "manual":
+        g.pop("accept", None)
+    elif mode is not None:
+        die("graph acceptance mode must be harness or manual")
+
+
+def graph_create(gid, title="", auto_accept=False, nodes=(), accept=None):
     if not NAME_RE.match(gid or ""):
         die("work graph ids are lowercase letters, digits and dashes")
     path = graph_path(gid)
@@ -3376,6 +3401,7 @@ def graph_create(gid, title="", auto_accept=False, nodes=()):
             die(f"work graph {gid!r} already exists (team dag show -g {gid})")
         g = dict(id=gid, title=title or gid, created=time.time(), updated=time.time(), autopilot=False,
                  auto_accept=bool(auto_accept), nodes={})
+        graph_accept_mode(g, accept)
         for x in nodes or []:
             n = make_node(x.get("id"), x.get("title"), x.get("description") or x.get("desc"), x.get("deps"),
                           x.get("agent"), x.get("spawn") or {k: x[k] for k in SPAWN_KEYS if k in x},
@@ -3404,19 +3430,135 @@ def nodes_from_spec(cid):
     return out
 
 
-def node_brief(g, n):
+HARNESS_SHA = re.compile(r"[0-9a-fA-F]{40}")
+HARNESS_READY = ("READY", "REPO", "BRANCH", "HEAD", "BASE", "HANDOFF", "CHECKS")
+HARNESS_VERDICT = ("VERDICT", "GATE", "PACKAGE", "HEAD", "BASE")
+
+
+def harness_fields(report, keys):
+    lines = (report or "").lstrip().splitlines()
+    fields = {}
+    for key, line in zip(keys, lines):
+        label, _, value = line.partition(":")
+        if label != key or not value.strip():
+            return None
+        fields[key.lower()] = value.strip()
+    if len(fields) != len(keys) or not HARNESS_SHA.fullmatch(fields["head"]):
+        return None
+    fields["head"] = fields["head"].lower()
+    return fields
+
+
+def harness_gate(n):
+    name = n.get("agent") or ""
+    if re.match(r"^review-\d", name):
+        return "fidelity"
+    if re.match(r"^code-review-\d", name):
+        return "quality"
+    return None
+
+
+def harness_build(n):
+    return re.match(r"^(?:builder|agy-build|refactor|build)(?:-|$)", n.get("agent") or "") is not None
+
+
+def harness_target(g, n):
+    builds = [g["nodes"][i] for i in n.get("deps") or [] if i in g["nodes"] and harness_build(g["nodes"][i])]
+    return builds[0] if len(builds) == 1 else None
+
+
+def harness_ready(n):
+    ready = (n.get("harness") or {}).get("ready") or harness_fields(n.get("result"), HARNESS_READY)
+    return ready if ready and ready["repo"] in ("core", "admin") else None
+
+
+def harness_review_nodes(g, build):
+    return [n for n in g["nodes"].values() if build["id"] in (n.get("deps") or []) and harness_gate(n)]
+
+
+def harness_verdict(n, report):
+    gate = harness_gate(n)
+    fields = harness_fields(report, HARNESS_VERDICT)
+    if (not gate or not fields or fields["gate"] != gate
+            or fields["verdict"] not in ("approve", "conditions", "return")):
+        return None
+    return fields
+
+
+def harness_merge_ready(g, deps):
+    reviews = {}
+    for n in deps:
+        if (gate := harness_gate(n)) and (build := harness_target(g, n)):
+            reviews.setdefault(build["id"], {}).setdefault(gate, []).append(n)
+    for build_id, gates in reviews.items():
+        if gates.keys() != {"fidelity", "quality"}:
+            continue
+        build = g["nodes"][build_id]
+        ready = harness_ready(build)
+        if build.get("status") != "done" or not ready:
+            return False
+        for nodes in gates.values():
+            for n in nodes:
+                verdict = harness_verdict(n, n.get("result"))
+                if (n.get("status") != "done" or not verdict or verdict["verdict"] != "approve"
+                        or verdict["head"] != ready["head"] or verdict["package"] != ready["ready"]):
+                    return False
+    return True
+
+
+def harness_summary(g, n):
+    gate = harness_gate(n)
+    build = harness_target(g, n) if gate else n if harness_build(n) else None
+    if not build:
+        return None
+    state = build.get("harness") or {}
+    verdicts = {key: {k: v for k, v in value.items() if k != "report"}
+                for key, value in (state.get("verdicts") or {}).items() if not gate or key == gate}
+    return dict(round=state.get("round", 1), verdicts=verdicts)
+
+
+def harness_handoff(g, n):
+    build = harness_target(g, n) if harness_gate(n) else None
+    if build and (ready := harness_ready(build)):
+        gate = harness_gate(n)
+        last = ((build.get("harness") or {}).get("verdicts") or {}).get(gate)
+        previous = last or harness_verdict(n, n.get("result"))
+        note = f"Review package {ready['ready']} at HEAD {ready['head']} and report the {gate} VERDICT for that HEAD."
+        if previous and previous["head"] != ready["head"]:
+            note += f" Review only the change since the HEAD in your previous verdict, {previous['head']}."
+        return note, []
+    state = n.get("harness") or {}
+    rework = state.get("rework")
+    if rework:
+        context = [dict(label=f"{gate.capitalize()} conditions at {verdict['head']}", text=verdict["report"])
+                   for gate, verdict in state["verdicts"].items()
+                   if verdict["head"] == rework["head"] and verdict["verdict"] == "conditions"]
+        return "Fix these conditions on the same branch and report a new READY with the new HEAD.", context
+    return "", []
+
+
+def node_brief(g, n, harness_note=""):
     lines = [f"Task `{n['id']}` of the work graph \"{g.get('title') or g['id']}\": {n['title']}", ""]
     if n.get("description"):
         lines += [n["description"].strip(), ""]
     if n.get("spec"):
-        lines += [f"It implements the OpenSpec change `{n['spec']}`. Read it first (`team spec show {n['spec']}`) "
-                  f"and tick its tasks as you finish them (`team spec task {n['spec']} TASK_ID`).", ""]
+        spec = f"It implements the OpenSpec change `{n['spec']}`. Read it first (`team spec show {n['spec']}`)"
+        if g.get("accept") == "harness":
+            spec += ". The spec keeper ticks the tasks after merge."
+        else:
+            spec += f" and tick its tasks as you finish them (`team spec task {n['spec']} TASK_ID`)."
+        lines += [spec, ""]
     back = [h for h in n.get("history") or [] if h.get("status") == "pending" and h.get("note") and h.get("by") in ("lead", "owner")]
     if n.get("attempts", 0) > 1 and back:
         lines += [f"This task was sent back by the {back[-1]['by']} with this note: {back[-1]['note']}", ""]
+    if harness_note:
+        lines += [harness_note, ""]
     flag = "" if g["id"] == "main" else f" -g {g['id']}"
-    lines += ["Finishing this turn with your report completes the task: the report is recorded on it and the "
-              "tasks that depend on it start. If you cannot finish, say so plainly in the report and mark the "
+    outcome = ("Finish this turn with the report required by the harness."
+               if g.get("accept") == "harness"
+               else "Finishing this turn with your report completes the task: the report is recorded on it and the "
+                    "tasks that depend on it start.")
+    lines += [outcome + " If you cannot finish, say so plainly in the report and mark the "
               f"task yourself: `team dag set {n['id']} --status blocked --note \"why\"{flag}`."]
     return "\n".join(lines)
 
@@ -3467,6 +3609,7 @@ def reserve_graph_tasks(gid, only):
             busy.add(who)
             n.update(status="running", started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
             n.pop("error", None)
+            n.pop("harness_report", None)
             node_log(n, "running", f"briefed {who}", by=actor() if only else "autopilot")
             changed[g["id"]] = g
             todo.append((g, n))
@@ -3484,15 +3627,21 @@ def dag_advance(gid=None, only=None):
         context = [dict(label=f"Result of task {d} ({g['nodes'][d].get('title', d)})", text=g["nodes"][d]["result"])
                    for d in n.get("deps") or [] if (g["nodes"].get(d) or {}).get("result")]
         ref = dict(graph=graph, id=nid)
+        note = ""
+        if g.get("accept") == "harness":
+            ref["attempt"] = n["attempts"]
+            note, review_context = harness_handoff(g, n)
+            context.extend(review_context)
+        brief = node_brief(g, n, note)
         try:
             if (agent_dir(n["agent"]) / "agent.json").exists():
-                enqueue(n["agent"], node_brief(g, n), context=context, node=ref, artifacts=n.get("artifacts"))
+                enqueue(n["agent"], brief, context=context, node=ref, artifacts=n.get("artifacts"))
                 start_runner(n["agent"])
             elif creates_agents and autopilot_creates_agents(project_info()):
                 sp = dict(n.get("spawn") or {})
                 if sp.get("worktree") is True:
                     sp["worktree"] = ""
-                create_agent(n["agent"], node_brief(g, n), context=context, node=ref, artifacts=n.get("artifacts"), **sp)
+                create_agent(n["agent"], brief, context=context, node=ref, artifacts=n.get("artifacts"), **sp)
             else:
                 def unreserve(current):
                     task = current["nodes"][nid]
@@ -3515,7 +3664,83 @@ def dag_advance(gid=None, only=None):
     return started
 
 
-def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None):
+def harness_reopen(n, note):
+    n.update(status="pending", started=None, ended=None)
+    n.pop("error", None)
+    node_log(n, "pending", note, by="autopilot")
+
+
+def harness_accept_build(g, n, report):
+    ready = harness_fields(report, HARNESS_READY)
+    if not ready or ready["repo"] not in ("core", "admin"):
+        return "review", "expected a READY block with a full HEAD"
+    previous = harness_ready(n)
+    state = n.setdefault("harness", {})
+    rework = state.get("rework")
+    if previous and any(ready[k] != previous[k] for k in ("ready", "repo", "branch")):
+        return "review", "READY changed the package, repository or branch"
+    if rework and ready["head"] == rework["head"]:
+        return "review", "fixing conditions requires a new READY HEAD"
+    state.setdefault("round", 1)
+    state["ready"] = ready
+    state.pop("rework", None)
+    if previous and previous["head"] != ready["head"]:
+        state["round"] += 1
+        for review in harness_review_nodes(g, n):
+            if review.get("status") == "done":
+                harness_reopen(review, f"review the changes at {ready['head']}")
+    return "done", f"accepted READY at {ready['head']} (round {state['round']})"
+
+
+def harness_accept_review(g, n, report, res):
+    build = harness_target(g, n)
+    verdict = harness_verdict(n, report)
+    ready = harness_ready(build) if build else None
+    if not verdict or not ready or verdict["head"] != ready["head"] or verdict["package"] != ready["ready"]:
+        return "review", "expected a VERDICT for this gate, package and current build HEAD"
+    state = build.setdefault("harness", {})
+    rework = state.get("rework")
+    if build.get("status") not in ("done", "blocked") and not rework:
+        return "review", "the build has no accepted READY for this review"
+    state["ready"] = ready
+    round_number = state.setdefault("round", 1)
+    gate = verdict["gate"]
+    decision = verdict["verdict"]
+    state.setdefault("verdicts", {})[gate] = dict(verdict, round=round_number, report=report[:8000])
+    note = f"{gate} verdict {decision} at {verdict['head']} (round {round_number})"
+    if decision == "approve":
+        return "done", note
+    if build.get("status") == "blocked":
+        return "blocked", note
+    heads = state.setdefault("conditions_heads", [])
+    if decision == "conditions" and verdict["head"] not in heads:
+        heads.append(verdict["head"])
+    if decision == "return" or len(heads) >= 2:
+        reason = f"{note}. " + ("Second round of conditions. " if decision == "conditions" else "") + "Lead decision required."
+        state.pop("rework", None)
+        build.update(status="blocked", ended=time.time(), error=reason)
+        node_log(build, "blocked", reason, by="autopilot")
+        res.update(blocked_build=build["id"], reason=reason)
+        return "blocked", note
+    if not rework:
+        reviews = [review["id"] for review in harness_review_nodes(g, build)]
+        state["rework"] = dict(head=verdict["head"], reviews=reviews)
+        harness_reopen(build, note)
+    n.update(started=None, ended=None)
+    return "pending", note
+
+
+def harness_accept(g, n, report, res):
+    if harness_gate(n):
+        return harness_accept_review(g, n, report, res)
+    if harness_build(n):
+        return harness_accept_build(g, n, report)
+    if re.match(r"^archaeology(?:-|$)", n.get("agent") or "") and re.match(r"\s*FACTS:[^\S\r\n]*\S", report or ""):
+        return "done", "accepted FACTS report"
+    return "review", "waiting for the lead's check"
+
+
+def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None, attempt=None):
     """The turn that worked on a task ended: record it, and start what that unblocks."""
     res = {}
 
@@ -3523,13 +3748,20 @@ def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None
         n = g["nodes"].get(nid)
         if not n:
             return
+        harness = g.get("accept") == "harness"
+        if harness and (n.get("agent") != agent or (attempt is not None and attempt != n.get("attempts"))):
+            return
         n["turn"] = turn
-        if report and (n.get("status") == "running" or not n.get("result")):
-            n["result"] = report[:8000]
+        submitted = n.pop("harness_report", None) if harness else None
+        result = submitted or report
         if n.get("status") != "running":         # the agent or the lead already moved it
+            if result and not n.get("result"):
+                n["result"] = result[:8000]
             return
         n["ended"] = time.time()
-        if status == "ok":
+        if status == "ok" and harness and not breaches:
+            n["status"], note = harness_accept(g, n, result, res)
+        elif status == "ok":
             n["status"] = "done" if g.get("auto_accept") and not breaches else "review"
             note = "turn finished" + ("" if n["status"] == "done" else "; waiting for the lead's check") \
                 + (f"; it tripped {len(breaches)} of its limits, so it needs a look" if breaches else "")
@@ -3538,6 +3770,8 @@ def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None
         else:
             n["status"], n["error"] = "failed", (error or f"the turn was {status}")[:1500]
             note = n["error"]
+        if harness or result:
+            n["result"] = (result or "")[:8000]
         node_log(n, n["status"], note, by=agent)
         left = [x for x in g["nodes"].values() if x.get("status") not in ("done", "skipped")]
         res.update(status=n["status"], title=n.get("title") or nid, left=len(left), total=len(g["nodes"]))
@@ -3548,12 +3782,16 @@ def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None
     if res:
         text = f"{res['title']}: {res['status']}" + (f". The whole graph is done ({res['total']} tasks)." if not res["left"] else "")
         emit(agent, "dag", graph=gid, node=nid, status=res["status"], text=text)
+        if res.get("blocked_build"):
+            emit(agent, "dag", graph=gid, node=res["blocked_build"], status="blocked", text=res["reason"])
     dag_advance(gid)
 
 
 def dag_show_text(v):
+    acceptance = ("harness reports count as done" if v.get("accept") == "harness"
+                  else "finished turns count as done" if v["auto_accept"] else "finished turns wait for the lead's check")
     lines = [f"{v['id']} · {v['title']} · {v['done']}/{v['total']} done · autopilot {'on' if v['autopilot'] else 'off'}"
-             + (" · finished turns count as done" if v["auto_accept"] else " · finished turns wait for the lead's check")]
+             f" · {acceptance}"]
     order = ("running", "review", "ready", "failed", "blocked", "waiting", "done", "skipped")
     for n in sorted(v["nodes"], key=lambda n: (order.index(n["state"]), n.get("created") or 0)):
         deps = f"  after {', '.join(n['deps'])}" if n.get("deps") else ""
@@ -3565,6 +3803,10 @@ def dag_show_text(v):
 
 def dag_node_labels(n):
     labels = [n.get("ready_note"), "exclusive" if n.get("exclusive") else None]
+    if harness := n.get("harness"):
+        labels.append(f"round {harness['round']}")
+        labels.extend(f"{gate} {v['verdict']} (round {v['round']}, {v['head'][:12]})"
+                      for gate, v in sorted(harness["verdicts"].items()))
     return "".join(f" · {label}" for label in labels if label)
 
 
@@ -3594,15 +3836,17 @@ def cmd_dag(args):
                   f"review {c.get('review', 0)}  failed {c.get('failed', 0)}  autopilot {'on' if v['autopilot'] else 'off'}  {v['title']}")
         return
     if act == "new":
-        nodes, title = [], args.title
+        nodes, title, accept = [], args.title, args.accept
         if args.file:
             spec = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
             nodes, title = spec.get("nodes") or [], title or spec.get("title")
             if spec.get("auto_accept"):
                 args.auto_accept = True
+            if accept is None:
+                accept = spec.get("accept")
         if args.from_spec:
             nodes, title = nodes + nodes_from_spec(args.from_spec), title or f"Change {args.from_spec}"
-        g = graph_create(gid, title or "", args.auto_accept, nodes)
+        g = graph_create(gid, title or "", args.auto_accept, nodes, accept=accept)
         print(f"work graph {gid} created with {len(g['nodes'])} task(s). Add tasks with: team dag add NODE --title ... "
               f"[--dep NODE] [--agent NAME]; start it with: team dag start" + ("" if gid == "main" else f" -g {gid}"))
         dag_advance()
@@ -3707,6 +3951,15 @@ def cmd_dag(args):
         graph_edit(gid, fn)
         after(f"removed {nid} from {gid}")
         return
+    if act == "set" and args.accept is not None:
+        if os.environ.get("TEAM_AGENT"):
+            die("changing graph acceptance is a lead command. Ask the lead.")
+        if names or any(getattr(args, k) is not None for k in
+                        ("title", "agent", "result", "spec", "desc", "retries", "status", "exclusive", "note")):
+            die("usage: team dag set --accept harness|manual [-g GRAPH]")
+        graph_edit(gid, lambda g: graph_accept_mode(g, args.accept))
+        after(f"graph {gid} acceptance: {args.accept}")
+        return
     if act in ("set", "done", "retry", "skip", "claim"):
         nid = one()
         if args.exclusive is not None and not isinstance(args.exclusive, bool):
@@ -3721,6 +3974,14 @@ def cmd_dag(args):
 
         def fn(g):
             n = g["nodes"].get(nid) or die(f"no task {nid!r} in graph {gid} (team dag show{'' if gid == 'main' else ' -g ' + gid})")
+            if g.get("accept") == "harness" and status == "done" and os.environ.get("TEAM_AGENT"):
+                if n.get("agent") != me(args) or n.get("status") != "running":
+                    die("an agent can submit a harness report only for its own running task. Ask the lead.")
+                if not args.result:
+                    die("submit your harness report with --result or in your final response")
+                n["harness_report"] = args.result[:8000]
+                res["submitted"] = True
+                return
             if act == "claim":
                 s = node_state(g, n)
                 if s != "ready":
@@ -3756,6 +4017,9 @@ def cmd_dag(args):
                 node_log(n, n.get("status") or "pending", args.note)
             res.update(state=node_state(g, n), title=n.get("title") or nid)
         graph_edit(gid, fn)
+        if res.get("submitted"):
+            print(f"{nid}: report recorded for validation when the turn ends")
+            return
         if status:
             tell_lead("dag", graph=gid, node=nid, status=res["state"],
                       text=f"{res['title']}: {res['state']}" + (f" ({args.note})" if args.note else ""))
@@ -4732,7 +4996,7 @@ def _ns(**kw):
     """The arguments a command reads, as the command line would give them, with tool values on top."""
     base = dict(file=None, text=None, raw=None, as_agent=None, json=False, note=None, names=[], graph=None,
                 title=None, desc=None, dep=None, agent=None, spec=None, retries=None, status=None, result=None,
-                auto_accept=False, exclusive=None, from_spec=None, type=None, why=None, what=None, capability=None, task=None,
+                auto_accept=False, accept=None, exclusive=None, from_spec=None, type=None, why=None, what=None, capability=None, task=None,
                 assign=None, undo=False, requirements=None, peek=False, add_dir=None, mcp=None, context=None,
                 context_from=None, image=None, wait=0, turn=None, all=False, verbose=False)
     base.update({k: None for k in SPAWN_KEYS})
@@ -4874,10 +5138,14 @@ def mcp_tools():
           "autopilot briefs each task's agent as soon as its dependencies are done.",
           dict(graph=G, title=S("What the graph delivers."), nodes=A("The tasks.", node_item),
                auto_accept=B("true: a finished turn makes its task done. false (default): it waits for your check."),
+               accept=S("Use harness report validation. Manual uses the auto_accept setting.", enum=["harness", "manual"]),
                from_spec=S("Make one task per task group of this OpenSpec change."), start=B("Turn autopilot on at once.")), [],
           lambda a: (_dag_create_tool, _ns(graph=g(a), title=a.get("title"), nodes=a.get("nodes") or [],
-                                           auto_accept=bool(a.get("auto_accept")), from_spec=a.get("from_spec"),
+                                           auto_accept=bool(a.get("auto_accept")), accept=a.get("accept"), from_spec=a.get("from_spec"),
                                            start=bool(a.get("start"))))),
+        T("dag_set_accept", "lead", "Set report acceptance for an existing graph.", dict(
+          graph=G, accept=S("Harness reports or the graph's legacy acceptance setting.", enum=["harness", "manual"])), ["accept"],
+          lambda a: (cmd_dag, _ns(action="set", graph=g(a), accept=a["accept"]))),
         T("dag_start", "lead", "Turn a graph's autopilot on: ready tasks are briefed to their agents, and each finished turn "
           "starts what it unblocks.", dict(graph=G), [], lambda a: (cmd_dag, _ns(action="start", graph=g(a)))),
         T("dag_pause", "lead", "Turn autopilot off: running tasks finish, nothing new starts.", dict(graph=G), [],
@@ -4954,7 +5222,8 @@ def mcp_tools():
 
 def _dag_create_tool(ns):
     nodes = list(ns.nodes) + (nodes_from_spec(ns.from_spec) if ns.from_spec else [])
-    grp = graph_create(ns.graph, ns.title or (f"Change {ns.from_spec}" if ns.from_spec else ""), ns.auto_accept, nodes)
+    grp = graph_create(ns.graph, ns.title or (f"Change {ns.from_spec}" if ns.from_spec else ""), ns.auto_accept, nodes,
+                       accept=ns.accept)
     print(f"work graph {ns.graph} created with {len(grp['nodes'])} task(s)")
     if ns.start:
         cmd_dag(_ns(action="start", graph=ns.graph))
@@ -5825,6 +6094,7 @@ def cli_parser():
     s.add_argument("--note")
     s.add_argument("--result")
     s.add_argument("--auto-accept", action="store_true", help="new: a finished turn makes its task done without the lead's check")
+    s.add_argument("--accept", choices=("harness", "manual"), help="new/set: graph report acceptance mode")
     s.add_argument("--exclusive", action=argparse.BooleanOptionalAction,
                    help="add/set: run this task alone across the project's work graphs")
     s.add_argument("--from-spec", metavar="CHANGE", help="new: one task per task group of this OpenSpec change")
@@ -5917,6 +6187,8 @@ def agent_command_refusal(args, name, project):
         if cmd == "spec" and action == "new" and args.assign is not None:
             return "assigning a change is a lead command"
         if cmd == "dag":
+            if args.accept is not None:
+                return "changing graph acceptance is a lead command"
             if args.network or (action == "set" and (args.spec is not None or args.retries is not None)):
                 return "those graph options are lead commands"
             if action == "claim" and any(getattr(args, k) is not None
