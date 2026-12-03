@@ -3920,6 +3920,11 @@ def reserve_graph_tasks(gid, only):
             if who in busy:
                 deferred[f"{g['id']}/{n['id']}"] = "agent busy"
                 continue
+            # An agent switched off (its backend's quota or account is out) is never briefed, also not when a gate
+            # sends a task straight back to it; the task waits until the agent is switched on again.
+            if agents.get(who, {}).get("off"):
+                deferred[f"{g['id']}/{n['id']}"] = "agent switched off"
+                continue
             deferred.pop(f"{g['id']}/{n['id']}", None)
             busy.add(who)
             n.update(status="running", started=time.time(), ended=None, attempts=n.get("attempts", 0) + 1)
