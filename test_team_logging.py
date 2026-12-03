@@ -231,6 +231,21 @@ class LoggingTests(unittest.TestCase):
         for s in ("runner start", "waiting for turn", "group cap", "runner exit", "stopped before turn"):
             self.assertIn(s, log)
 
+    def test_brief_shows_a_lead_note_left_since_the_previous_brief(self):
+        g = dict(id="migration", title="Migration")
+        hist = [dict(status="pending", by="lead", note="created"),
+                dict(status="running", by="autopilot", note="briefed b"),
+                dict(status="failed", by="b", note="403"),
+                dict(status="pending", by="lead", note="continue from your worktree as it is"),
+                dict(status="running", by="autopilot", note="briefed b")]
+        n = dict(id="t1", title="T", attempts=1, history=hist)
+        self.assertIn("continue from your worktree as it is", team.node_brief(g, n))
+        n["history"] = [dict(status="running", by="autopilot", note="briefed b")]      # a first brief: no note
+        self.assertNotIn("sent back", team.node_brief(g, n))
+        n["history"] = hist[:4] + [dict(status="running", by="autopilot", note="briefed b"),
+                                   dict(status="done", by="b"), dict(status="running", by="autopilot", note="briefed b")]
+        self.assertNotIn("continue from your worktree", team.node_brief(g, n))
+
     def test_turn_slots_admit_older_waiter_before_newer_caller(self):
         self.cli("project", "set", "--max-running", "1", "--group-cap", "arch=2")
         old_name, new_name = "builder-old", "builder-new"

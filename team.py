@@ -3771,9 +3771,15 @@ def node_brief(g, n, harness_note=""):
         else:
             spec += f" and tick its tasks as you finish them (`team spec task {n['spec']} TASK_ID`)."
         lines += [spec, ""]
-    back = [h for h in n.get("history") or [] if h.get("status") == "pending" and h.get("note") and h.get("by") in ("lead", "owner")]
-    if n.get("attempts", 0) > 1 and back:
-        lines += [f"This task was sent back by the {back[-1]['by']} with this note: {back[-1]['note']}", ""]
+    hist = n.get("history") or []
+    back = [(i, h) for i, h in enumerate(hist)
+            if h.get("status") == "pending" and h.get("note") and h.get("by") in ("lead", "owner")]
+    runs = [i for i, h in enumerate(hist) if h.get("status") == "running"]
+    previous_brief = runs[-2] if len(runs) > 1 else -1      # the last one is this brief, logged just before it
+    # A note left since the previous brief is always shown: a task put back after a pause or an outage keeps its
+    # attempt count, so `attempts > 1` alone hid "continue from your worktree" (3 Dec).
+    if back and (n.get("attempts", 0) > 1 or back[-1][0] > previous_brief):
+        lines += [f"This task was sent back by the {back[-1][1]['by']} with this note: {back[-1][1]['note']}", ""]
     if harness_note:
         lines += [harness_note, ""]
     flag = "" if g["id"] == "main" else f" -g {g['id']}"
