@@ -1248,13 +1248,22 @@ def scan_event(backend, ev, st):
 # ------------------------------------------------------------------ runner
 
 def reserve_turn(name, slot, held=None):
-    """Serialize admission, including runners that have not launched their backend yet."""
+    """Serialize admission, including runners that have not launched their backend yet.
+
+    First come, first served: a free slot goes to the runners that have waited longest (their turn.wait `since`).
+    A runner that just finished a turn asks again with a fresh `since`, so it cannot take the slot back from agents
+    already waiting (3 Dec: busy builders kept every build slot and others waited for good)."""
+    if held is None:
+        held = {}
+    held.setdefault("since", time.time())
     with locked(PROJECTS / PROJECT / "turn-slots"):
         p = project_info()
+        caps = p.get("group_caps") or {}
         total_cap = int(os.environ.get("TEAM_MAX_RUNNING") or p.get("max_running", DEFAULT_MAX_RUNNING))
         group = load_agent(name).get("group") or ""
-        group_cap = (p.get("group_caps") or {}).get(group)
+        group_cap = caps.get(group)
         groups = []
+        waiters = []
         for a in all_agents():
             other = a["name"]
             if other == name:
@@ -1264,10 +1273,19 @@ def reserve_turn(name, slot, held=None):
                 groups.append(reservation.get("group") or "")
             elif active_turn(other):
                 groups.append(a.get("group") or "")
-        if len(groups) >= total_cap or (group_cap is not None and groups.count(group) >= group_cap):
-            if held is not None:
-                held.update(reason="group cap" if group_cap is not None and groups.count(group) >= group_cap
-                            else "turn slot", group=group)
+            waiting = read_json(agent_dir(other) / "turn.wait") or {}
+            if pid_alive(waiting.get("runner")):
+                try:
+                    since = float(waiting.get("since"))
+                except (TypeError, ValueError):
+                    since = 0
+                if since < held["since"]:
+                    waiters.append(waiting.get("group") or a.get("group") or "")
+        group_room = group_cap is None or group_cap - groups.count(group) > waiters.count(group)
+        older_with_room = sum(caps.get(w) is None or groups.count(w) < caps.get(w) for w in waiters)
+        total_room = total_cap - len(groups) > older_with_room
+        if not total_room or not group_room:
+            held.update(reason="group cap" if not group_room else "turn slot", group=group)
             return False
         atomic_write(slot, json.dumps(dict(runner=os.getpid(), group=group)))
         return True
@@ -1625,7 +1643,7 @@ def run_agent(name):
             while not (adir / "stop.flag").exists() and not reserve_turn(name, slot, held):
                 # Held by a turn or group cap: say so, so the agent is not shown as working meanwhile.
                 if not (adir / "turn.wait").exists():
-                    atomic_write(adir / "turn.wait", json.dumps(dict(runner=os.getpid(), since=time.time(), **held)))
+                    atomic_write(adir / "turn.wait", json.dumps(dict(runner=os.getpid(), **held)))
                     diagnostic("runner", "waiting for turn", agent=name, pid=os.getpid(), **held)
                 time.sleep(5)
             (adir / "turn.wait").unlink(missing_ok=True)

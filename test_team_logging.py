@@ -231,6 +231,32 @@ class LoggingTests(unittest.TestCase):
         for s in ("runner start", "waiting for turn", "group cap", "runner exit", "stopped before turn"):
             self.assertIn(s, log)
 
+    def test_turn_slots_admit_older_waiter_before_newer_caller(self):
+        self.cli("project", "set", "--max-running", "1", "--group-cap", "arch=2")
+        old_name, new_name = "builder-old", "builder-new"
+        team.save_agent(dict(self.agent, name=old_name))
+        team.save_agent(dict(self.agent, name=new_name))
+        old_wait = team.agent_dir(old_name) / "turn.wait"
+        team.atomic_write(old_wait, json.dumps(dict(runner=os.getpid(), since=time.time() - 60, group="arch")))
+        with patch("team.pid_alive", side_effect=lambda pid: pid == os.getpid()):
+            newer = {}
+            self.assertFalse(team.reserve_turn(new_name, team.agent_dir(new_name) / "turn.slot", newer))
+            self.assertEqual(newer["reason"], "turn slot")
+            since = newer["since"]
+            self.assertFalse(team.reserve_turn(new_name, team.agent_dir(new_name) / "turn.slot", newer))
+            self.assertEqual(newer["since"], since)
+            self.assertTrue(team.reserve_turn(old_name, team.agent_dir(old_name) / "turn.slot", {}))
+            self.assertFalse(team.reserve_turn(new_name, team.agent_dir(new_name) / "turn.slot", {}))
+        team.agent_dir(old_name).joinpath("turn.slot").unlink()
+        old_wait.unlink()
+
+        dead_wait = team.agent_dir(old_name) / "turn.wait"
+        team.atomic_write(dead_wait, json.dumps(dict(runner=987654321, since=time.time() - 60, group="arch")))
+        with patch("team.pid_alive", side_effect=lambda pid: pid == os.getpid()):
+            self.assertTrue(team.reserve_turn(new_name, team.agent_dir(new_name) / "turn.slot", {}))
+        team.agent_dir(new_name).joinpath("turn.slot").unlink()
+        dead_wait.unlink()
+
     @unittest.skipUnless(os.name == "nt", "Windows job flags")
     def test_windows_breakaway_refusal_is_logged(self):
         with patch("team.subprocess.Popen", side_effect=[PermissionError("private error text"), object()]) as spawn:
