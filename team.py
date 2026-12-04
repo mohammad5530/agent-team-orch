@@ -1352,6 +1352,30 @@ def deliver_tells(name):
             pass
 
 
+def task_thread_key(node):
+    """The thread a graph task belongs to. A fix round shares its task's thread: a node titled "Fix the gate
+    conditions on X" (the lead's send-conditions rounds) belongs to X, and x-r2, x-r3 to x. A message's node is
+    {graph, id, attempt}; a bare id is accepted too."""
+    graph = None
+    if isinstance(node, dict):
+        graph, node = node.get("graph"), node.get("id")
+    if not isinstance(node, str) or not node:
+        return ""
+    try:
+        for g in all_graphs():
+            if graph and g.get("id") != graph:
+                continue
+            n = (g.get("nodes") or {}).get(node)
+            if n:
+                m = re.match(r"Fix the gate conditions on (\S+)", n.get("title") or "")
+                if m:
+                    return task_thread_key(dict(graph=g.get("id"), id=m.group(1))) if m.group(1) != node else node
+                break
+    except Exception:            # a graph being rewritten: fall back to the name rule
+        pass
+    return re.sub(r"-r\d+$", "", node)
+
+
 def run_turn(name, files, msgs, answer_receipts=()):
     a = load_agent(name)
     adir = agent_dir(name)
@@ -1362,6 +1386,19 @@ def run_turn(name, files, msgs, answer_receipts=()):
     while (read_json(tdir / f"{n:04d}.meta.json") or {}).get("ended"):
         n += 1
     base = tdir / f"{n:04d}"
+    # A new graph task starts a fresh thread (owner, 4 Dec: lower token cost without lowering quality). A thread that
+    # carried an agent across every task since it was spawned re-sent ~315k tokens of finished work on each model call,
+    # against ~22k for a fresh one. The same task, its fix rounds (<task>-r2, -r3) and lead messages with no task keep
+    # the thread; the brief, the rules and the agent's memory file carry what a new task needs.
+    task = next((task_thread_key(m["node"]) for m in msgs if m.get("node")), "")
+    if task and a.get("thread_id") and a.get("thread_task") and a["thread_task"] != task:
+        a.setdefault("past_threads", []).append(a["thread_id"])
+        a["thread_id"] = None
+        save_agent(a)
+        diagnostic("runner", "fresh thread for a new task", agent=name, task=task, previous=a.get("thread_task"))
+    if task and a.get("thread_task") != task:
+        a["thread_task"] = task
+        save_agent(a)
     fresh = not a.get("thread_id")
     body = message_block(msgs, questions(name), backend)
     sig = rules_sig(a)

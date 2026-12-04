@@ -218,6 +218,11 @@ chat).
   `team memory NAME --add "..."` by you), which a new thread is given.
   Long threads cost more each turn: for a new piece of work,
   `team reset NAME` (keeps the memory file), then `team send`.
+  Work-graph tasks do this by themselves: a turn for a different graph task
+  starts a fresh thread (the old one goes to `past_threads`). The same
+  task, its fix rounds (`TASK-r2`, or a task titled "Fix the gate
+  conditions on TASK") and messages that name no task keep the thread. So
+  put everything a task needs in its brief, not in an earlier conversation.
 - **Agents talk to each other** with `team tell NAME "..."`, which wakes
   the teammate. You see it in your inbox, but it does not wake you. Say in
   the brief who an agent may need. Each agent may send 30 such messages an hour.

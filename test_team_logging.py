@@ -133,6 +133,31 @@ class LoggingTests(unittest.TestCase):
         self.assertNotIn("private brief", log)
         self.assertIn("task report attached", self.cli("logs", "dag"))
 
+    def test_new_task_starts_a_fresh_thread_and_fix_rounds_keep_it(self):
+        self.graph(dict(id="reading", agent=self.agent["name"]), dict(id="reading-r2", agent=self.agent["name"]),
+                   dict(id="other-fix", agent=self.agent["name"], title="Fix the gate conditions on reading"))
+        name = self.agent["name"]
+        team.save_agent(dict(team.load_agent(name), thread_id="T-old", thread_task="earlier-task"))
+        self.running("reading")
+        team.enqueue(name, "brief", node=dict(graph="main", id="reading", attempt=1))
+        self.run_stub()
+        a = team.load_agent(name)
+        self.assertEqual(a.get("past_threads"), ["T-old"])
+        self.assertIsNone(a.get("thread_id"))
+        self.assertEqual(a["thread_task"], "reading")
+        for fix in ("reading-r2", "other-fix"):                  # fix rounds share the task's thread
+            with self.subTest(fix=fix):
+                team.save_agent(dict(team.load_agent(name), thread_id="T-keep"))
+                self.running(fix)
+                team.enqueue(name, "fix brief", node=dict(graph="main", id=fix, attempt=1))
+                self.run_stub()
+                a = team.load_agent(name)
+                self.assertEqual(a["thread_id"], "T-keep")
+                self.assertEqual(a.get("past_threads"), ["T-old"])
+        team.enqueue(name, "a lead message with no task")         # no node: the thread is kept
+        self.run_stub()
+        self.assertEqual(team.load_agent(name)["thread_id"], "T-keep")
+
     def test_answer_turn_can_finish_a_self_blocked_task(self):
         self.graph(dict(id="reading", agent=self.agent["name"]))
         self.running("reading")
