@@ -48,6 +48,13 @@ variable, or by standing inside the project's root. Begin every session
 with `team status` and `team inbox`: the team may have moved, and the
 owner may have acted, since you last looked.
 
+Every model call resends the agent's whole thread, so a long thread full of
+test logs and diffs is where the tokens go. For Codex agents,
+`team project set ID --codex-tool-output-tokens 5000 --codex-compact-tokens 160000`
+keeps at most that much of each tool output and compacts the thread once it
+reaches that size (0 goes back to Codex's defaults). It applies from each
+agent's next turn.
+
 ## Choose how to run the work
 
 | The request | Do this |

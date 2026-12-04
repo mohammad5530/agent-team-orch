@@ -11,6 +11,7 @@ Projects
   team project list
   team project rules [ID]                           path of the project's rules file for agents
   team project set [ID] [--autopilot-creates-agents on|off] [--group-cap NAME=N]...
+                   [--codex-tool-output-tokens N] [--codex-compact-tokens N]
   Pick the project with -p ID, the TEAM_PROJECT variable, or by standing inside its root.
 
 Lead commands
@@ -514,6 +515,15 @@ def cmd_project(args):
                 p["turn_timeout"] = args.turn_timeout
             if args.openspec_dir:
                 p["openspec_dir"] = args.openspec_dir
+            for key, value in (("codex_tool_output_tokens", args.codex_tool_output_tokens),
+                               ("codex_compact_tokens", args.codex_compact_tokens)):
+                if value is not None:            # 0 goes back to Codex's own default
+                    if value < 0:
+                        die(f"--{key.replace('_', '-')} takes a number of tokens, 0 or more")
+                    if value:
+                        p[key] = value
+                    else:
+                        p.pop(key, None)
             if args.backends:            # e.g. "codex", or "codex,claude" to allow both again
                 names = [b.strip() for b in args.backends.split(",") if b.strip()]
                 if any(b not in BACKENDS for b in names):
@@ -521,7 +531,8 @@ def cmd_project(args):
                 p["allowed_backends"] = names
             atomic_write(path, json.dumps(p, indent=2))
         result = {k: p.get(k) for k in ("id", "default_models", "default_effort", "max_running", "allowed_backends",
-                                       "token_budget", "turn_timeout", "openspec_dir")}
+                                       "token_budget", "turn_timeout", "openspec_dir",
+                                       "codex_tool_output_tokens", "codex_compact_tokens")}
         print(json.dumps(dict(result, **scheduling_options(p)), indent=2))
 
 
@@ -1043,6 +1054,14 @@ def codex_cmd(a, last_path, images=()):
         "-c", "sandbox_workspace_write.writable_roots=[" + ",".join(f"'{r}'" for r in roots) + "]",
         "-c", "sandbox_workspace_write.network_access=" + ("true" if a.get("network") else "false"),
     ]
+    # Token cost: every model call resends the whole thread, and big tool outputs (test logs, diffs, file dumps) made
+    # up most of it. A project can cap each output and compact the thread sooner (`team project set
+    # --codex-tool-output-tokens N --codex-compact-tokens N`); unset, Codex's own defaults apply.
+    proj = project_info() if PROJECT else {}
+    if int(proj.get("codex_tool_output_tokens") or 0) > 0:
+        cfg += ["-c", f"tool_output_token_limit={int(proj['codex_tool_output_tokens'])}"]
+    if int(proj.get("codex_compact_tokens") or 0) > 0:
+        cfg += ["-c", f"model_auto_compact_token_limit={int(proj['codex_compact_tokens'])}"]
     # MCP servers in the owner's Codex config may reach production systems:
     # they are off for team agents unless the lead names them with --mcp.
     own = team_mcp(a["name"])
@@ -6552,6 +6571,10 @@ def cli_parser():
     s.add_argument("--token-budget", type=int, help="set: stop starting turns once the project has used this many tokens (0: no limit)")
     s.add_argument("--turn-timeout", type=float, help="set: stop a turn that runs longer than this many minutes (0: no limit)")
     s.add_argument("--openspec-dir", help="set: the OpenSpec folder, relative to the project root (default: openspec)")
+    s.add_argument("--codex-tool-output-tokens", type=int,
+                   help="set: keep at most this many tokens of each tool output in a Codex agent's thread (0: Codex's default)")
+    s.add_argument("--codex-compact-tokens", type=int,
+                   help="set: compact a Codex agent's thread once it holds this many tokens (0: Codex's default)")
     s.add_argument("--backends", help="set: which backends may be used, e.g. codex or codex,claude")
     s.set_defaults(fn=cmd_project, no_project=True)
 
