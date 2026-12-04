@@ -63,6 +63,39 @@ class LoggingTests(unittest.TestCase):
                     return team.run_turn(self.agent["name"], files, msgs, receipts)
             return team.run_turn(self.agent["name"], files, msgs, receipts)
 
+    def test_git_push_limit_ignores_search_arguments(self):
+        agent = dict(self.agent, limits=dict(deny_commands=["git push"]))
+        for command in (
+                "rg -n 'def (shell|git_command|command_breach)|shell_command_words|git push' "
+                "team.py test_team_logging.py skills/agent-team/SKILL.md",
+                '''pwsh -NoProfile -Command "rg -n -i 'git merge|git push' agent.json"''',
+                '''powershell.exe -Command "Select-String -Pattern 'git push' -Path agent.json"''',
+                """cmd.exe /c findstr /i /c:"git merge|git push" agent.json""",
+                'grep -n "git push" agent.json',
+                'rg -n git push agent.json',
+                'git log -S "git push"',
+                'echo git push'):
+            with self.subTest(command=command):
+                self.assertIsNone(team.command_breach(agent, command))
+
+    def test_git_push_limit_matches_invoked_git_subcommand(self):
+        agent = dict(self.agent, limits=dict(deny_commands=["git push"]))
+        for command in (
+                "git push origin",
+                "GIT.EXE push",
+                '''pwsh -NoProfile -Command "git -C 'work tree' push origin"''',
+                r'''pwsh -Command '& "C:\Program Files\Git\bin\git.exe" push' ''',
+                'cmd.exe /c "git.exe push origin"',
+                'cmd.exe /c "git.exe --bare push origin"',
+                "cmd /c git push",
+                '''pwsh -Command "rg -i 'git push' agent.json; git push"'''):
+            with self.subTest(command=command):
+                self.assertIn("it must not run", team.command_breach(agent, command))
+
+    def test_team_calls_still_parse_through_shell_wrappers(self):
+        command = '''pwsh -Command "python -B team.py dag show; team note 'team status'"'''
+        self.assertEqual(list(team.shell_team_calls(command)), [["dag", "show"], ["note", "team status"]])
+
     def test_stale_writer_recovers_and_live_writer_is_preserved(self):
         self.graph(dict(id="stale", agent="writer"), dict(id="live", agent="live"),
                    dict(id="record", agent="archaeology-1", exclusive=True))
@@ -135,6 +168,39 @@ class LoggingTests(unittest.TestCase):
         self.assertNotIn("Original answer", log)
         self.assertNotIn("Replacement answer", log)
 
+    def test_answer_is_visible_in_current_task_history_through_dag_show(self):
+        name = self.agent["name"]
+        self.graph(dict(id="waiting-task", agent=name), dict(id="other-task", agent=name))
+        self.running("waiting-task")
+        self.running("other-task")
+        team.atomic_write(team.agent_dir(name) / "runner.lock", json.dumps(dict(pid=os.getpid())))
+        env = dict(self.env, TEAM_AGENT=name, PYTHONIOENCODING="utf-8")
+        self.cli("dag", "set", "waiting-task", "--status", "blocked", "--note", "BLOCKED ON Q33", env=env)
+        team.emit(name, "question", qid="Q33", text="Do I keep the current implementation?")
+        team.emit(name, "question", qid="Q34", text="Is this the new scope?")
+        other = self.node("other-task")
+        self.cli("answer", name, "Q33", "Keep the implementation.\nPreserve the existing check.", "--later")
+        self.assertEqual(self.node("other-task"), other)
+        task = self.node("waiting-task")
+        self.assertEqual(task["status"], "blocked")
+        self.assertTrue(team.agent_set_block(task, name))
+        self.assertEqual(task["history"][-1]["by"], "lead")
+
+        request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(
+            name="dag_show", arguments=dict(node="waiting-task")))
+        result = json.loads(self.cli("mcp", input=json.dumps(request) + "\n", env=env))["result"]
+        self.assertFalse(result["isError"])
+        self.assertIn("lead: note (Answer to Q33: Keep the implementation.\nPreserve the existing check.)",
+                      result["content"][0]["text"])
+
+        active = team.agent_dir(name) / "turn.active"
+        meta = team.agent_dir(name) / "turns" / "0001.meta.json"
+        team.atomic_write(active, json.dumps(dict(turn=1, runner=os.getpid(), started=time.time())))
+        team.atomic_write(meta, json.dumps(dict(messages=[dict(node=dict(graph="main", id="other-task"))])))
+        self.cli("answer", name, "Q34", "Use the new scope.", "--later")
+        self.assertEqual(self.node("other-task")["history"][-1]["note"], "Answer to Q34: Use the new scope.")
+        self.assertEqual(self.node("waiting-task"), task)
+
     def test_reaccept_accepts_names_before_and_after_graph_option(self):
         self.graph(dict(id="one", agent=self.agent["name"]), dict(id="two", agent=self.agent["name"]))
         def reset(g):
@@ -178,6 +244,24 @@ class LoggingTests(unittest.TestCase):
         self.assertIn(f"accepted READY at {head}", log)
         self.assertIn(f"fidelity verdict approve at {head}", log)
         self.assertIn(f"quality verdict approve at {head}", log)
+
+    def test_harness_accepts_fenced_ready_and_verdict(self):
+        builder, reviewer = "builder-heavy-1", "review-1"
+        self.graph(dict(id="build", agent=builder),
+                   dict(id="review", agent=reviewer, deps=["build"]))
+        head, base = "1" * 40, "2" * 40
+        ready = (f"READY: WP-fixture-001\nREPO: core\nBRANCH: fixture\nHEAD: {head}\nBASE: {base}\n"
+                 "HANDOFF: work/handoffs/WP-fixture-001.md\nCHECKS: fixture -> passed")
+        verdict = f"VERDICT: approve\nGATE: fidelity\nPACKAGE: WP-fixture-001\nHEAD: {head}\nBASE: {base}"
+        for task, agent, report in (("build", builder, ready), ("review", reviewer, verdict)):
+            with self.subTest(task=task):
+                fenced = f"\n```text\n{report}\n```\n"
+                self.assertEqual(team.harness_lines(fenced), report.splitlines())
+                self.running(task, agent)
+                team.dag_turn_done("main", task, agent, "ok", fenced, 1)
+                self.assertEqual(self.node(task)["status"], "done")
+                self.assertEqual(self.node(task)["result"], fenced)
+        self.assertEqual(self.node("build")["harness"]["verdicts"]["fidelity"]["head"], head)
 
     def test_full_harness_verdict_is_stored_and_delivered(self):
         builder, reviewer = "agy-docs-1", "review-1"
@@ -230,6 +314,22 @@ class LoggingTests(unittest.TestCase):
         log = self.cli("logs", "runner")
         for s in ("runner start", "waiting for turn", "group cap", "runner exit", "stopped before turn"):
             self.assertIn(s, log)
+
+    def test_dag_set_dep_refuses_before_changing_task_status(self):
+        self.graph(dict(id="build", agent=self.agent["name"]),
+                   dict(id="gate", agent="review-1"))
+        self.cli("dag", "set", "gate", "--status", "blocked")
+        before = self.node("gate")
+        with self.assertRaises(subprocess.CalledProcessError) as refused:
+            self.cli("dag", "set", "gate", "--dep", "build", "--status", "pending")
+        self.assertEqual(refused.exception.returncode, 2)
+        self.assertIn("Use team dag link DEP TASK", refused.exception.stderr)
+        self.assertEqual(self.node("gate"), before)
+
+        self.cli("dag", "link", "build", "gate")
+        self.cli("dag", "set", "gate", "--status", "pending")
+        graph = team.load_graph("main")
+        self.assertEqual(team.node_state(graph, graph["nodes"]["gate"]), "waiting")
 
     def test_brief_shows_a_lead_note_left_since_the_previous_brief(self):
         g = dict(id="migration", title="Migration")

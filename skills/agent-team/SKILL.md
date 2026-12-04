@@ -87,7 +87,8 @@ owner may have acted, since you last looked.
      `team_answer` with `later: true` to record an answer without starting
      a turn. It will also ride along with the next message that starts a turn.
      If the question ID is closed or unknown, the command lists the agent's
-     open question IDs.
+     open question IDs. Answers to questions about a current graph task
+     also appear in its history in `team dag show NODE` and `dag_show`.
    - A finished turn: the report is printed. **A report is not proof.**
      Run the check it names, read the diff, open the output. Then
      `team send server-1 "next piece, or the fix list"` (same thread, full
@@ -266,6 +267,10 @@ The same options work on `team spawn`. What each one does:
 | `--deny-command` | Every command of a turn is read from its stream as it starts. `--on-breach stop` ends the turn at the first one; the default reports it |
 | `--token-budget`, `--max-turns` | A turn does not start once it is used up |
 
+For a `--deny-command "git push"` limit, the runner checks the executable and
+subcommand, including inside PowerShell and cmd wrappers. Search patterns
+and other arguments that mention the command are treated as text.
+
 A tripped limit (done, or tried and blocked) is a `GUARDRAIL` line in your
 inbox, wakes your `team wait`, shows on the agent's chat and the Overview
 page, and sends its graph task to review even in an auto-accept graph.
@@ -362,6 +367,8 @@ team dag set --accept harness|manual [-g ID]
   stage the rollout and configure the agents' limits with `team spawn`.
   A task with a missing agent stays ready and is briefed once the lead
   spawns the agent. The lead can also set this through `team_project_scheduling`.
+- Use `team dag link DEP TASK` to add a dependency to an existing task.
+  The `--dep` option is for `dag add`.
 - Assign a task to `lead` for work the lead handles. When dependencies clear,
   the task appears once in the lead's inbox. Close it with
   `team dag set NODE --status done --result "..."`.

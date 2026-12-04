@@ -1816,12 +1816,41 @@ def cmd_answer(args):
         answer.with_suffix(".consumed").unlink(missing_ok=True)
         if not later:
             enqueue(name, text, qid=qid)
+    log_answer_on_task(name, qid, text)
     diagnostic("runner", "answer recorded", agent=name, qid=qid, later=later)
     if later:
         print(f"answer to {qid} recorded for {name} without waking it")
         return
     start_runner(name)
     print(f"answer to {qid} sent to {name}")
+
+
+def log_answer_on_task(name, qid, text):
+    """Record an answer on its named blocker or the agent's current assignment."""
+    with graph_lock():
+        tasks = [(g, n) for g in all_graphs() for n in g["nodes"].values()
+                 if n.get("agent") == name and n.get("status") in ("running", "blocked")]
+        question = re.compile(rf"\b{re.escape(qid)}\b", re.I)
+        matched = []
+        for g, n in tasks:
+            if n["status"] == "blocked":
+                block = next((h for h in reversed(n.get("history") or []) if h["status"] != "note"), {})
+                if block.get("status") == "blocked" and question.search(block.get("note") or ""):
+                    matched.append((g, n))
+        if not matched and (turn := active_turn(name)):
+            meta = read_json(agent_dir(name) / "turns" / f"{turn['turn']:04d}.meta.json") or {}
+            refs = [m.get("node") for m in meta.get("messages") or []]
+            refs.extend((turn.get("resumed_tasks") or {}).values())
+            assigned = {(ref["graph"], ref["id"]) for ref in refs if ref}
+            matched = [(g, n) for g, n in tasks if (g["id"], n["id"]) in assigned]
+        if not matched and len(tasks) == 1:
+            matched = tasks
+        changed = {}
+        for g, n in matched:
+            node_log(n, "note", f"Answer to {qid}: {text}", by="lead")
+            changed[g["id"]] = g
+        for g in changed.values():
+            save_graph(g)
 
 
 def fmt_usage(u):
@@ -3647,10 +3676,20 @@ HARNESS_READY = ("READY", "REPO", "BRANCH", "HEAD", "BASE", "HANDOFF", "CHECKS")
 HARNESS_VERDICT = ("VERDICT", "GATE", "PACKAGE", "HEAD", "BASE")
 
 
+def harness_lines(report):
+    lines = (report or "").strip().splitlines()
+    if len(lines) > 2 and (opening := re.match(r"`{3,}|~{3,}", lines[0])):
+        fence = opening[0]
+        closing = lines[-1].strip()
+        if closing.startswith(fence) and not closing.strip(fence[0]):
+            lines = lines[1:-1]
+    return [line.strip().strip("`*").strip() for line in lines]
+
+
 def harness_fields(report, keys):
     """The block (READY: ... or VERDICT: ...) whose lines start with these keys in order. Agents often
     narrate before it, so it may start on any line; the last complete block wins."""
-    lines = [line.strip().strip("`*").strip() for line in (report or "").splitlines()]
+    lines = harness_lines(report)
     for start in reversed([i for i, line in enumerate(lines) if line.startswith(keys[0] + ":")]):
         fields = {}
         for key, line in zip(keys, lines[start:start + len(keys)]):
@@ -4175,6 +4214,8 @@ def dag_node_labels(n):
 
 def cmd_dag(args):
     act, names, gid = args.action, list(args.names or []), args.graph or "main"
+    if act == "set" and args.dep:
+        die("team dag set does not accept --dep. Use team dag link DEP TASK [-g GRAPH].")
 
     def one(what="NODE"):
         if not names:
@@ -4584,7 +4625,17 @@ def command_breach(a, command):
     """Why an agent must not have run this command, or None."""
     command = str(command)
     c = " ".join(command.split()).lower()
+    git_calls = None
     for d in (a.get("limits") or {}).get("deny_commands") or []:
+        prefix = [shell_value(word).lower() for word in SHELL_WORD_RE.findall(d)]
+        if len(prefix) >= 2 and shell_program(prefix[0]) in ("git", "git.exe") and prefix[1] == "push":
+            if git_calls is None:
+                git_calls = [git_arguments(words[1:]) for words in shell_command_words(command)
+                             if shell_program(words[0]) in ("git", "git.exe")]
+            blocked_args = prefix[1:]
+            if any(args[:len(blocked_args)] == blocked_args for args in git_calls):
+                return f"it must not run `{d}`"
+            continue
         want = " ".join(d.split()).lower()
         if want and re.search(r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])", c):
             return f"it must not run `{d}`"
@@ -4607,28 +4658,30 @@ def command_breach(a, command):
 SHELL_WORD_RE = re.compile(r'''"(?:\\["\\]|[^"])*"|'(?:''|[^'])*'|[^\s;|&(){}"']+|[;\n|&(){}]+''')
 
 
-def shell_team_calls(command, depth=0):
-    """Recognize literal team invocations as command words, including common shell wrappers."""
+def shell_command_words(command, depth=0):
+    """Yield command arguments for shell segments and common shell wrappers."""
     words = []
     for token in SHELL_WORD_RE.findall(command) + [";"]:
         if re.fullmatch(r"[;\n|&(){}]+", token):
             if words:
-                yield from team_call_words(words, depth)
+                yield from unwrap_command_words(words, depth)
                 words = []
         else:
             words.append(token)
 
 
-def team_call_words(words, depth):
-    def value(word):
-        return word[1:-1] if word.startswith(("'", '"')) else word
+def shell_value(word):
+    return word[1:-1] if word.startswith(("'", '"')) else word
 
-    def executable(word):
-        return re.split(r"[/\\]", value(word))[-1].lower()
 
-    if executable(words[0]) in ("exec", "command", "call"):
+def shell_program(word):
+    return re.split(r"[/\\]", shell_value(word))[-1].lower()
+
+
+def unwrap_command_words(words, depth):
+    if shell_program(words[0]) in ("exec", "command", "call"):
         words = words[1:]
-    if words and executable(words[0]) in ("env", "env.exe"):
+    if words and shell_program(words[0]) in ("env", "env.exe"):
         words = words[1:]
         while words and words[0].startswith("-"):
             option = words.pop(0)
@@ -4638,26 +4691,49 @@ def team_call_words(words, depth):
         words = words[1:]
     if not words:
         return
-    exe, rest = executable(words[0]), words[1:]
-    if re.fullmatch(r"(?:py|python(?:\d+(?:\.\d+)?)?)(?:\.exe)?", exe):
-        while rest and rest[0].startswith("-"):
-            option = rest.pop(0)
-            if option in ("-c", "-m"):
-                return
-            if option in ("-W", "-X") and rest:
-                rest.pop(0)
-        if rest and executable(rest[0]) == "team.py":
-            yield [value(w) for w in rest[1:]]
-    elif exe in ("team", "team.cmd", "team.py"):
-        yield [value(w) for w in rest]
-    elif depth < 4 and exe.removesuffix(".exe") in ("pwsh", "powershell", "cmd", "sh", "bash", "zsh"):
+    yield words
+    exe, rest = shell_program(words[0]), words[1:]
+    if depth < 4 and exe.removesuffix(".exe") in ("pwsh", "powershell", "cmd", "sh", "bash", "zsh"):
         for i, word in enumerate(rest):
             if word.lower() in ("-c", "-lc", "-command", "/c", "/k") and i + 1 < len(rest):
                 script = rest[i + 1:]
                 if len(script) == 1:
-                    script = [value(script[0])]
-                yield from shell_team_calls(" ".join(script), depth + 1)
+                    script = [shell_value(script[0])]
+                yield from shell_command_words(" ".join(script), depth + 1)
                 break
+
+
+def git_arguments(words):
+    args = [shell_value(word).lower() for word in words]
+    while args:
+        option = args[0]
+        if option in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+            args = args[2:]
+        elif option in ("--no-pager", "--paginate", "-p", "--no-optional-locks", "--no-replace-objects",
+                        "--bare", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+                        "--icase-pathspecs", "--no-lazy-fetch", "--no-advice") or option.startswith(
+                ("--git-dir=", "--work-tree=", "--namespace=", "--config-env=", "--exec-path=", "--super-prefix=")):
+            args = args[1:]
+        else:
+            break
+    return args
+
+
+def shell_team_calls(command):
+    for words in shell_command_words(command):
+        exe, rest = shell_program(words[0]), words[1:]
+        if re.fullmatch(r"(?:py|python(?:\d+(?:\.\d+)?)?)(?:\.exe)?", exe):
+            while rest and rest[0].startswith("-"):
+                option = rest.pop(0)
+                if option in ("-c", "-m"):
+                    break
+                if option in ("-W", "-X") and rest:
+                    rest.pop(0)
+            else:
+                if rest and shell_program(rest[0]) == "team.py":
+                    yield [shell_value(w) for w in rest[1:]]
+        elif exe in ("team", "team.cmd", "team.py"):
+            yield [shell_value(w) for w in rest]
 
 
 def event_commands(backend, ev):
