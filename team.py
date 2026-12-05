@@ -2057,7 +2057,16 @@ def _short(v, n=4000):
     return s if len(s) <= n else s[:n] + f"\n… (+{len(s) - n} characters)"
 
 
-def codex_entries(recs):
+def entry_output(value, limit, mode):
+    if mode is None:
+        return {"output": _short(value, limit)}
+    body = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    if mode == "full":
+        return {"output": body}
+    return {"output": _short(body, 1500), "output_truncated": len(body) > 1500}
+
+
+def codex_entries(recs, output_mode=None):
     out, by_id = [], {}
     for rec in recs:
         ev, ts = rec.get("event") or {}, rec.get("ts")
@@ -2079,8 +2088,8 @@ def codex_entries(recs):
         elif it_t == "command_execution":
             code = it.get("exit_code")
             e = dict(kind="command", command=it.get("command", ""),
-                     output=_short((it.get("aggregated_output") or "").rstrip(), 6000), exit_code=code,
-                     state="running" if not done else ("done" if code in (0, None) else "failed"))
+                     exit_code=code, state="running" if not done else ("done" if code in (0, None) else "failed"),
+                     **entry_output((it.get("aggregated_output") or "").rstrip(), 6000, output_mode))
         elif it_t == "file_change":
             e = dict(kind="edit", state="done" if done else "running",
                      changes=[dict(path=c.get("path", ""), kind=c.get("kind", "")) for c in it.get("changes") or []])
@@ -2091,8 +2100,8 @@ def codex_entries(recs):
             e = dict(kind="search", text=it.get("query", ""))
         elif it_t == "mcp_tool_call":
             e = dict(kind="tool", name=f"{it.get('server', '')}.{it.get('tool', '')}",
-                     args=_short(it.get("arguments") or "", 1500), output=_short(it.get("result") or "", 3000),
-                     state="running" if not done else ("failed" if it.get("error") else "done"))
+                     args=_short(it.get("arguments") or "", 1500), state="running" if not done else ("failed" if it.get("error") else "done"),
+                     **entry_output(it.get("result") or "", 3000, output_mode))
         elif it_t == "error":
             msg = str(it.get("message") or "")
             # Codex's own notices about its config and about a model switch are not errors.
@@ -2116,7 +2125,7 @@ def codex_entries(recs):
     return out
 
 
-def claude_entries(recs):
+def claude_entries(recs, output_mode=None):
     out, by_id = [], {}
     partial = {}                    # text and thinking still being written, by block index
     for rec in recs:
@@ -2179,7 +2188,7 @@ def claude_entries(recs):
                     if e["kind"] != "todo":
                         e["state"] = "failed" if b.get("is_error") else "done"
                     if e["kind"] in ("command", "tool"):
-                        e["output"] = _short(c or "", 6000)
+                        e.update(entry_output(c or "", 6000, output_mode))
         elif t == "result" and ev.get("is_error"):
             out.append(dict(ts=ts, kind="error", text=str(ev.get("result") or ev.get("subtype"))))
     return out + [partial[i] for i in sorted(partial) if partial[i]["text"].strip()]
@@ -2189,7 +2198,7 @@ AGY_EDITS = ("write_file", "write_to_file", "replace_file_content", "multi_repla
              "sed_file", "notebook_edit")
 
 
-def antigravity_entries(recs):
+def antigravity_entries(recs, output_mode=None):
     out, by_step = [], {}
     for rec in recs:
         ev, ts = rec.get("event") or {}, rec.get("ts")
@@ -2233,10 +2242,10 @@ def antigravity_entries(recs):
                     m = re.search(r"exited with code (-?\d+)", text)
                     code = int(m.group(1)) if m else None
                     body = text.split("Command output:\n", 1)[-1]
-                    e.update(output=_short(str(err or body).rstrip(), 6000), exit_code=code,
-                             state="failed" if err or code not in (0, None) else "done")
+                    e.update(exit_code=code, state="failed" if err or code not in (0, None) else "done",
+                             **entry_output(str(err or body).rstrip(), 6000, output_mode))
                 elif e["kind"] == "tool":
-                    e.update(output=_short(str(err or text), 3000), state="failed" if err else "done")
+                    e.update(state="failed" if err else "done", **entry_output(str(err or text), 3000, output_mode))
                 elif e["kind"] == "edit":
                     e["state"] = "failed" if err else "done"
         elif typ in ("agent_response", "thinking", "planner_response"):
@@ -2260,16 +2269,20 @@ def event_records(lines):
             yield rec
 
 
-def parse_turn_entries(recs, backend):
-    entries = {"codex": codex_entries, "antigravity": antigravity_entries}.get(backend, claude_entries)(recs)
+def parse_turn_entries(recs, backend, output_mode=None):
+    entries = {"codex": codex_entries, "antigravity": antigravity_entries}.get(backend, claude_entries)(recs, output_mode)
     for e in entries:
         if e.get("output") and "@@TEAM:" in e["output"]:
             e["output"] = MARK_RE.sub("(passed on by the team tool)", e["output"])
     return entries
 
 
-def turn_entries(events_path, backend):
-    return parse_turn_entries(event_records(read_text(events_path).splitlines()), backend)
+def turn_entries(events_path, backend, output_mode=None):
+    try:
+        with events_path.open(encoding="utf-8", errors="replace") as stream:
+            return parse_turn_entries(event_records(stream), backend, output_mode)
+    except OSError:
+        return []
 
 
 def tail_event_batches(path, size):
@@ -2418,15 +2431,46 @@ def find_images(text, a, limit=12):
     return found
 
 
-def agent_events(name):
+def agent_event_paths(name):
+    directory = agent_dir(name) / "out"
+    return list(directory.glob("*.json")) + list((directory / "read").glob("*.json"))
+
+
+def agent_events(name, *, paths=None, start=None, end=None):
     """What the agent sent out during its turns: questions, notes and messages to teammates."""
-    d = agent_dir(name) / "out"
     evs = []
-    for f in list(d.glob("*.json")) + list((d / "read").glob("*.json")):
+    for f in agent_event_paths(name) if paths is None else paths:
+        if start is not None:
+            prefix = f.name.split("-", 1)[0]
+            # New events have their epoch nanoseconds in the filename.
+            # Allow for the time between creating the event and naming its file.
+            if len(prefix) >= 18 and prefix.isdecimal() and int(prefix) / 1e9 < start:
+                continue
         ev = read_json(f)
         if ev and ev.get("kind") in ("question", "note", "tell", "spec", "dag"):
-            evs.append(ev)
+            if start is None or start <= ev["ts"] < end:
+                evs.append(ev)
     return sorted(evs, key=lambda e: e["ts"])
+
+
+def entry_images(e, a):
+    if e["kind"] == "message":
+        return find_images(e.get("text"), a)
+    if e["kind"] == "edit":
+        return [str(p) for p in (image_ok(a, c["path"]) for c in e.get("changes") or []) if p]
+    return []
+
+
+def transcript_turn(mp, meta, a, output_mode=None):
+    stem = mp.name[:-len(".meta.json")]
+    meta["entries"] = turn_entries(mp.parent / f"{stem}.events.jsonl", meta.get("backend") or a.get("backend", "codex"), output_mode)
+    if output_mode is None:
+        for e in meta["entries"]:
+            if pics := entry_images(e, a):
+                e["images"] = pics
+        if meta.get("fresh_thread"):
+            meta["full_prompt"] = read_text(mp.parent / f"{stem}.prompt.md")
+    meta.setdefault("status", "running")
 
 
 def transcript(name, turn=None, last=None):
@@ -2440,23 +2484,15 @@ def transcript(name, turn=None, last=None):
         meta = read_json(mp) or {}
         if turn and meta.get("turn") != turn:
             continue
-        stem = mp.name[:-len(".meta.json")]
-        meta["entries"] = turn_entries(tdir / f"{stem}.events.jsonl", meta.get("backend") or a.get("backend", "codex"))
-        for e in meta["entries"]:
-            if e["kind"] == "message":
-                pics = find_images(e.get("text"), a)
-            elif e["kind"] == "edit":
-                pics = [str(p) for p in (image_ok(a, c["path"]) for c in e.get("changes") or []) if p]
-            else:
-                pics = []
-            if pics:
-                e["images"] = pics
-        if meta.get("fresh_thread"):
-            meta["full_prompt"] = read_text(tdir / f"{stem}.prompt.md")
-        meta.setdefault("status", "running")
+        transcript_turn(mp, meta, a)
         turns.append(meta)
+    attach_turn_events(name, turns, agent_events(name))
+    return turns
+
+
+def attach_turn_events(name, turns, events):
     answers = agent_dir(name) / "answers"
-    for ev in agent_events(name):
+    for ev in events:
         home = None
         for t in turns:
             if ev["ts"] >= t["started"] - 1:
@@ -2477,7 +2513,6 @@ def transcript(name, turn=None, last=None):
         home["entries"].append(e)
     for t in turns:
         t["entries"].sort(key=lambda e: e.get("ts") or 0)
-    return turns
 
 
 def entry_text(e, verbose=False):
@@ -3562,7 +3597,17 @@ def graph_edit(gid, fn):
     """Change a graph under its lock. `fn` gets the graph and may die; what it returns is returned."""
     with graph_lock():
         g = load_graph(gid)
+        previous = set(g["nodes"])
         out = fn(g)
+        for nid in g["nodes"].keys() - previous:
+            node = g["nodes"][nid]
+            node.setdefault("spec", "")
+            node.setdefault("created", time.time())
+            node.setdefault("hold", None)
+            if not isinstance(node["spec"], str) or not isinstance(node["created"], (int, float)):
+                die(f"task {nid}: spec must be a string and created must be a timestamp")
+            if node["hold"] is not None and not isinstance(node["hold"], str):
+                die(f"task {nid}: hold must be a string or null")
         save_graph(g)
     return out
 
@@ -3623,7 +3668,8 @@ def graph_cycle(nodes):
 
 
 def graph_node_view(g, n, agents, creates_agents):
-    v = dict(n, state=node_state(g, n))
+    spec = n.get("spec")
+    v = dict(n, state=node_state(g, n), spec=spec if isinstance(spec, str) else "")
     v.pop("harness", None)
     v.pop("harness_report", None)
     if g.get("accept") == "harness":
@@ -6231,6 +6277,142 @@ def team_sig():
             tuple((a["name"], agent_sig(a["name"], a)) for a in all_agents()))
 
 
+CHAT_ROWS = 40
+CHAT_BYTES = 200_000
+CHAT_HEADER = ("turn", "started", "ended", "status", "backend", "model", "effort", "fresh_thread", "usage")
+
+
+def chat_cursor(value):
+    match = re.fullmatch(r"([1-9][0-9]{0,8}):([0-9]{1,9})", value)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def chat_meta_paths(folder):
+    paths = ((p.name.split(".", 1)[0], p) for p in folder.glob("*.meta.json"))
+    return sorted((int(number), path) for number, path in paths if number.isdecimal())
+
+
+def chat_rows(a, mp, meta, events, mode):
+    transcript_turn(mp, meta, a, mode)
+    attach_turn_events(a["name"], [meta], events)
+    return [("messages", m) for m in meta.get("messages", [])] + [("entries", e) for e in meta["entries"]]
+
+
+def dashboard_page(a, before=""):
+    edge = chat_cursor(before) if before else None
+    if before and edge is None:
+        return None
+    folder = agent_dir(a["name"]) / "turns"
+    metas = chat_meta_paths(folder)
+    event_paths = agent_event_paths(a["name"])
+    page = []
+    count, size = 0, 0
+    older = first = None
+    last = None
+    end = float("inf")
+    if edge:
+        split = next((i for i, (number, _) in enumerate(metas) if number > edge[0]), len(metas))
+        if split < len(metas):
+            end = (read_json(metas[split][1]) or {}).get("started", float("inf")) - 1
+        metas = metas[:split]
+    for number, mp in reversed(metas):
+        meta = read_json(mp)
+        if not meta or "started" not in meta:
+            continue
+        header = {k: meta[k] for k in CHAT_HEADER if k in meta}
+        header.update(turn=number, status=meta.get("status", "running"), entries=[], messages=[])
+        if meta.get("error"):
+            header["error"] = _short(meta["error"], 1000)
+        if meta.get("changed"):
+            header["changed"] = [_short(path, 300) for path in meta["changed"][:80]]
+        if meta.get("breaches"):
+            header["breaches"] = [
+                dict(breach, what=_short(breach.get("what") or "", 300), why=_short(breach.get("why") or "", 300))
+                for breach in meta["breaches"][:30]
+            ]
+        if len(json.dumps(header)) > 25_000:
+            header.pop("changed", None)
+            header.pop("breaches", None)
+        # A cursor can start in the middle of a turn, including a running one.
+        events = agent_events(a["name"], paths=event_paths, start=header["started"] - 1, end=end)
+        rows = chat_rows(a, mp, meta, events, "preview")
+        end = header["started"] - 1
+        header_cost = len(json.dumps(header)) + 4
+        ceiling = min(len(rows), edge[1]) if edge and edge[0] == number else len(rows)
+        if not before and not page and not ceiling and header["status"] == "running":
+            page.append(header)
+            size += header_cost
+        for index in range(ceiling - 1, -1, -1):
+            kind, item = rows[index]
+            key = f"{number}:{index}"
+            item = dict(item, cursor=key)
+            if kind == "entries" and (pics := entry_images(item, a)):
+                item["images"] = pics
+            cost = len(json.dumps(item)) + 2
+            if cost > CHAT_BYTES // 2:
+                # Keep a navigable preview even when a single message contains a large attachment or report.
+                item = {k: item[k] for k in ("kind", "ts", "sender", "qid", "command", "name", "state", "cursor") if k in item}
+                for field in ("text", "output", "command"):
+                    if field in rows[index][1]:
+                        item[field] = _short(rows[index][1][field], 1500)
+                item["truncated"] = True
+                cost = len(json.dumps(item)) + 2
+            new_turn = not header["entries"] and not header["messages"]
+            if count >= CHAT_ROWS or size + cost + (header_cost if new_turn else 0) > CHAT_BYTES - 100:
+                older = first
+                break
+            if new_turn:
+                page.append(header)
+                size += header_cost
+            header[kind].append(item)
+            first = key
+            if last is None:
+                last = key
+            count += 1
+            size += cost
+        if older:
+            break
+    for turn in page:
+        turn["messages"].reverse()
+        turn["entries"].reverse()
+    return dict(turns=list(reversed(page)), before=older, first=first, last=last)
+
+
+def dashboard_item(a, key):
+    cursor = chat_cursor(key)
+    if cursor is None:
+        return None
+    turn, index = cursor
+    folder = agent_dir(a["name"]) / "turns"
+    mp = folder / f"{turn:04d}.meta.json"
+    meta = read_json(mp)
+    if not meta or "started" not in meta:
+        return None
+    later = next((read_json(p) for number, p in chat_meta_paths(folder) if number > turn), None)
+    end = later["started"] - 1 if later and "started" in later else float("inf")
+    rows = chat_rows(a, mp, meta, agent_events(a["name"], start=meta["started"] - 1, end=end), "full")
+    if index < len(rows):
+        return dict(rows[index][1], cursor=key)
+    return None
+
+
+def chat_delta(previous, page):
+    if previous is None:
+        return page
+    old = {item["cursor"]: item for turn in previous["turns"]
+           for kind in ("messages", "entries") for item in turn[kind]}
+    headers = {turn["turn"]: {k: v for k, v in turn.items() if k not in ("messages", "entries")}
+               for turn in previous["turns"]}
+    turns = []
+    for turn in page["turns"]:
+        header = {k: v for k, v in turn.items() if k not in ("messages", "entries")}
+        changed = {kind: [item for item in turn[kind] if old.get(item["cursor"]) != item]
+                   for kind in ("messages", "entries")}
+        if any(changed.values()) or headers.get(turn["turn"]) != header:
+            turns.append(dict(header, **changed))
+    return dict(page, turns=turns, delta=True)
+
+
 class DashboardSnapshots:
     """Share the latest build per project and feed. The lock only protects the cache maps."""
 
@@ -6286,9 +6468,20 @@ def api(path, q):
         if not NAME_RE.match(name) or not (agent_dir(name) / "agent.json").exists():
             return None
         a = load_agent(name)
+        if one("item"):
+            return dashboard_item(a, one("item"))
+        if one("view") == "chat" or one("before"):
+            return dashboard_page(a, one("before"))
         ans = agent_dir(name) / "answers"
         qs = [dict(qid=k, text=ev["text"], ts=ev["ts"], answer=(read_json(ans / f"{k}.json") or {}).get("text"))
               for k, ev in sorted(questions(name).items(), key=lambda kv: kv[1]["ts"])]
+        if one("view") == "info":
+            prompt = ""
+            for mp in sorted((agent_dir(name) / "turns").glob("*.meta.json"), reverse=True):
+                if (read_json(mp) or {}).get("fresh_thread"):
+                    prompt = read_text(mp.with_name(mp.name.replace(".meta.json", ".prompt.md")))
+                    break
+            return dict(memory=read_text(agent_dir(name) / "memory.md"), questions=qs, full_prompt=prompt)
         n = one("turns", "8")
         return dict(now=time.time(), agent=api_agent_summary(a),
                     turns=transcript(name, last=None if n == "all" else int(n)),
@@ -6399,21 +6592,37 @@ def cmd_serve(args):
                 seen[kind] = data
                 return data
 
+            previous_page = None
             while True:
                 try:
                     more = {}
+                    # Flush the selected chat before building project-wide state.
+                    if NAME_RE.fullmatch(name) and (agent_dir(name) / "agent.json").is_file():
+                        turns = (q.get("turns") or [""])[0]
+                        sig = agent_sig(name)
+
+                        def agent_snapshot():
+                            if turns:
+                                return api("/api/agent", {"project": [pid], "name": [name], "turns": [turns]})
+                            a = load_agent(name)
+                            return dict(agent=api_agent_summary(a), total_turns=a.get("turns", 0),
+                                        page=dashboard_page(a))
+
+                        detail = snapshot("agent", (sig, turns), agent_snapshot,
+                                          lambda data: quiet_refresh_at([data["agent"]]), agent=(name, turns))
+                        if detail is not None:
+                            if not turns:
+                                page = detail["page"]
+                                detail = dict(detail, page=chat_delta(previous_page, page))
+                                previous_page = page
+                            body = json.dumps(detail)
+                            self.wfile.write(f"event: agent\ndata: {body}\n\n".encode())
+                            self.wfile.flush()
+                            beat = time.time()
                     tsig = snapshots.get((pid, "team-signature", ""), None, team_sig, ttl=0.5)
                     if tsig is not None:
                         more["state"] = snapshot("state", tsig, lambda: api("/api/state", {"project": [pid]}),
                                                  lambda state: quiet_refresh_at(state["agents"]))
-                    if NAME_RE.fullmatch(name) and (agent_dir(name) / "agent.json").is_file():
-                        turns = (q.get("turns") or ["12"])[0]
-                        sig = agent_sig(name)
-                        more["agent"] = snapshot(
-                            "agent", (sig, turns),
-                            lambda: api("/api/agent", {"project": [pid], "name": [name], "turns": [turns]}),
-                            lambda data: quiet_refresh_at([data["agent"]]), agent=(name, turns),
-                        )
                     if want and time.monotonic() - slow >= 1:
                         slow = time.monotonic()
                         ssig = specs_sig() if want & {"specs", "overview"} else None

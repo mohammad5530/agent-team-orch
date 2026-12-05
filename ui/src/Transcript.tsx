@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { CliShell } from "@/components/ui/knowns/agent-cli-core/agent-cli-frame";
 import { CliMessage, CliThinking, CliTodos, CliToolCall, CliWorking } from "@/components/ui/knowns/agent-cli-core/agent-cli-grammar";
 import { PAD } from "@/components/ui/knowns/agent-cli-core/agent-cli-look";
@@ -6,6 +6,7 @@ import { shellWords } from "@/components/ui/knowns/agent-cli-codex/codex-exec";
 import { cn } from "@/lib/knowns/utils";
 import { clock, prettyCommand, span, usageText, type AgentSummary, type Entry, type Turn } from "./api";
 import { backendName } from "./Chat";
+import { ChatHistoryStart, FullChatItem, useChatScroll, type useChatHistory } from "./chat-history";
 
 /** The agent's reasoning: the look's "thought for" line, then the text itself, folded when long. */
 function Thinking({ entry, elapsed }: { entry: Entry; elapsed: number }) {
@@ -59,7 +60,7 @@ function EntryRow({ e, prev, codex }: { e: Entry; prev: number; codex: boolean }
   }
 }
 
-function TurnBlock({ t, codex, now }: { t: Turn; codex: boolean; now: number }) {
+function TurnBlock({ t, codex, now, project, agent }: { t: Turn; codex: boolean; now: number; project: string; agent: string }) {
   const running = t.status === "running";
   let prev = t.started;
   return (
@@ -74,10 +75,18 @@ function TurnBlock({ t, codex, now }: { t: Turn; codex: boolean; now: number }) 
         <span className="h-px flex-1 bg-[var(--cli-border)]" />
       </div>
       {t.messages.map((m, i) => (
-        <CliMessage key={`m${i}`} role="user" text={(m.qid ? `[answer to ${m.qid}] ` : "") + m.text} />
+        <div key={m.cursor ?? i} data-chat-row={m.cursor}>
+          <CliMessage role="user" text={(m.qid ? "[answer to " + m.qid + "] " : "") + m.text} />
+          <FullChatItem project={project} agent={agent} item={m} />
+        </div>
       ))}
       {t.entries.map((e, i) => {
-        const row = <EntryRow key={i} e={e} prev={prev} codex={codex} />;
+        const row = (
+          <div key={e.cursor ?? i} data-chat-row={e.cursor}>
+            <EntryRow e={e} prev={prev} codex={codex} />
+            <FullChatItem project={project} agent={agent} item={e} />
+          </div>
+        );
         prev = e.ts;
         return row;
       })}
@@ -89,12 +98,12 @@ function TurnBlock({ t, codex, now }: { t: Turn; codex: boolean; now: number }) 
 }
 
 /** One agent's thread as a terminal session, in the look of the CLI that runs it. */
-export function Transcript({ agent, turns, total }: { agent: AgentSummary; turns: Turn[]; total: number }) {
+export function Transcript({ agent, history, project }: { agent: AgentSummary; history: ReturnType<typeof useChatHistory>; project: string }) {
+  const { turns, loadEarlier } = history;
+  const { box, onScroll } = useChatScroll(turns, loadEarlier);
   const codex = agent.backend === "codex";
   const running = turns.some((t) => t.status === "running");
   const [time, setTime] = useState(0);
-  const box = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
 
   useEffect(() => {
     if (!running) return;
@@ -102,23 +111,11 @@ export function Transcript({ agent, turns, total }: { agent: AgentSummary; turns
     return () => clearInterval(id);
   }, [running]);
 
-  const size = turns.reduce((n, t) => n + t.entries.length + t.messages.length, 0);
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [size, agent.name]);
-  useEffect(() => {
-    stick.current = true;
-  }, [agent.name]);
-
   return (
     <div
       ref={box}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-      }}
-      className="relative h-full min-h-0 overflow-auto rounded-xl"
+      onScroll={onScroll}
+      className="relative h-full min-h-0 overflow-auto rounded-xl [overflow-anchor:none]"
     >
       <CliShell preset={codex ? "codex-like" : agent.backend === "antigravity" ? "antigravity-like" : "claude-like"} agent={agent.name} time={time} className="min-h-full">
         <div className={cn(PAD, "pt-3")}>
@@ -137,10 +134,10 @@ export function Transcript({ agent, turns, total }: { agent: AgentSummary; turns
           </p>
         </div>
         <div className={cn(PAD, "flex flex-col gap-[1.4em] py-4")}>
-          {total > turns.length && <CliMessage role="note" text={`${total - turns.length} earlier turn(s) not shown. Run: team log ${agent.name} --all`} />}
+          {turns.length > 0 && <ChatHistoryStart history={history} box={box} />}
           {turns.length === 0 && <CliMessage role="note" text="No turn has started yet." />}
           {turns.map((t) => (
-            <TurnBlock key={t.turn} t={t} codex={codex} now={Date.now() / 1000} />
+            <TurnBlock key={t.turn} t={t} codex={codex} now={Date.now() / 1000} project={project} agent={agent.name} />
           ))}
         </div>
       </CliShell>

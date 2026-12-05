@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AiAnswer } from "@/components/ui/knowns/ai-answer/ai-answer";
 import { Badge } from "@/components/ui/knowns/badge";
 import { CodeBlock } from "@/components/ui/knowns/code-block/code-block";
@@ -9,6 +9,7 @@ import { ToolCallGroup } from "@/components/ui/knowns/tool-call-card/tool-call-c
 import { modelIcon } from "@/lib/knowns/icons/model-icons";
 import type { Actor, Span } from "@/lib/knowns/types";
 import { cn } from "@/lib/knowns/utils";
+import { ChatHistoryStart, FullChatItem, useChatScroll, type useChatHistory } from "./chat-history";
 import { artifactUrl, clock, fileUrl, prettyCommand, span, usageText, type AgentSummary, type Backend, type Entry, type Turn, type TurnMessage } from "./api";
 import { AnswerBox } from "./Controls";
 import type { TeamScope } from "./kit";
@@ -412,6 +413,12 @@ function Work({ entries, agent, since, scope }: { entries: Entry[]; agent: Agent
           <ThinkingState variant="compact" status="done" steps={[]} reasoning={reasoning} reasoningLines={6} elapsed={Math.max(1, Math.round(thinking[0].ts - since))} defaultOpen={false} />
         ))}
       {spans.length > 0 && <ToolCallGroup spans={spans} actors={actors} open={open ?? busy} onOpenChange={setOpen} maxHeight={260} />}
+      {entries.filter((entry) => entry.output_truncated || entry.truncated).map((entry) => (
+        <div key={entry.cursor}>
+          <span className="mr-2 text-xs text-muted-foreground">{oneLine(entry.command ?? entry.name ?? "")}</span>
+          <FullChatItem project={scope.project} agent={agent.name} item={entry} />
+        </div>
+      ))}
       {todo && (
         <ul className="m-0 flex list-none flex-col gap-1.5 rounded-xl border border-border px-4 py-3 text-[13px]">
           {(todo.items ?? []).map((it, i) => (
@@ -472,7 +479,7 @@ function TurnView({ t, agent, scope }: { t: Turn; agent: AgentSummary; scope: Ch
   const facts = [t.ended ? `Took ${span(t.ended - t.started)}` : null, t.usage && (t.usage.input_tokens || t.usage.output_tokens) ? usageText(t.usage) : null].filter(Boolean).join(" · ");
   const now = agent.now && agent.now.running && agent.now.kind === "command" ? agent.now : null;
   return (
-    <section aria-label={`Turn ${t.turn}`} className="flex flex-col gap-5">
+    <section data-turn={t.turn} aria-label={`Turn ${t.turn}`} className="flex flex-col gap-5">
       <p className="m-0 flex items-center gap-3 text-[11px] uppercase tracking-wide text-muted-foreground">
         <span className="h-px flex-1 bg-border" />
         Turn {t.turn}
@@ -481,7 +488,10 @@ function TurnView({ t, agent, scope }: { t: Turn; agent: AgentSummary; scope: Ch
       </p>
 
       {t.messages.map((m, i) => (
-        <Incoming key={i} m={m} at={t.started} scope={scope} agent={agent.name} />
+        <div key={m.cursor ?? i} data-chat-row={m.cursor}>
+          <Incoming m={m} at={t.started} scope={scope} agent={agent.name} />
+          <FullChatItem project={scope.project} agent={agent.name} item={m} />
+        </div>
       ))}
 
       <div className="grid grid-cols-[28px_minmax(0,1fr)] gap-x-3">
@@ -493,19 +503,20 @@ function TurnView({ t, agent, scope }: { t: Turn; agent: AgentSummary; scope: Ch
             <span className="font-mono">{modelLine(t.model ? t : agent)}</span>
           </p>
           {ps.map((p, i) => {
-            if (p.kind === "work") return <Work key={i} entries={p.entries} agent={agent} since={p.since} scope={scope} />;
+            if (p.kind === "work") return <div key={p.entries[0]?.cursor ?? i} data-chat-row={p.entries[0]?.cursor}><Work entries={p.entries} agent={agent} since={p.since} scope={scope} /></div>;
             if (p.kind === "error") return <Problem key={i}>{p.entry.text}</Problem>;
             if (p.kind === "out") return <Outgoing key={i} e={p.entry} scope={scope} agent={agent.name} />;
             const e = p.entry;
             if (i !== lastSay || running)
               return (
-                <div key={i} className="flex flex-col gap-2.5">
+                <div key={e.cursor ?? i} data-chat-row={e.cursor} className="flex flex-col gap-2.5">
                   <Prose quiet text={e.text ?? ""} ts={e.ts} streaming={e.streaming} />
+                  <FullChatItem project={scope.project} agent={agent.name} item={e} />
                   <Pictures paths={e.images} scope={scope} agent={agent.name} />
                 </div>
               );
             return (
-              <article key={i} className="rounded-2xl border border-border bg-card shadow-xs">
+              <article key={e.cursor ?? i} data-chat-row={e.cursor} className="rounded-2xl border border-border bg-card shadow-xs">
                 <header className="flex flex-wrap items-center gap-2 px-5 pt-4">
                   <Badge size="sm" tone={t.status === "ok" ? "success" : t.status === "failed" ? "danger" : "neutral"} dot>
                     {t.status === "ok" ? "Report to the lead" : t.status === "failed" ? "Last message before the turn failed" : "Last message before the turn was stopped"}
@@ -514,6 +525,7 @@ function TurnView({ t, agent, scope }: { t: Turn; agent: AgentSummary; scope: Ch
                 </header>
                 <div className="flex flex-col gap-3 px-5 pb-4 pt-3">
                   <Prose text={e.text ?? ""} ts={e.ts} />
+                  <FullChatItem project={scope.project} agent={agent.name} item={e} />
                   <Pictures paths={e.images} scope={scope} agent={agent.name} />
                 </div>
                 {facts && <footer className="rounded-b-2xl border-t border-border bg-muted/30 px-5 py-2.5 text-[11.5px] text-muted-foreground tabular-nums">{facts}</footer>}
@@ -567,30 +579,19 @@ function TurnView({ t, agent, scope }: { t: Turn; agent: AgentSummary; scope: Ch
 }
 
 /** One agent's thread as a conversation: messages to it on the right; its thinking, work, reports and outgoing messages on the left. */
-export function Chat({ agent, turns, total, scope }: { agent: AgentSummary; turns: Turn[]; total: number; scope: ChatScope }) {
-  const box = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
-  const size = turns.reduce((n, t) => n + t.entries.reduce((m, e) => m + 1 + (e.text?.length ?? 0) + (e.output?.length ?? 0), 0) + t.messages.length + (t.status === "running" ? 0 : 1), 0);
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [size, agent.name]);
-  useEffect(() => {
-    stick.current = true;
-  }, [agent.name]);
+export function Chat({ agent, history, scope }: { agent: AgentSummary; history: ReturnType<typeof useChatHistory>; scope: ChatScope }) {
+  const { turns, loadEarlier } = history;
+  const { box, onScroll } = useChatScroll(turns, loadEarlier);
   const last = turns[turns.length - 1];
   const switched = last?.model && last.status !== "running" && (last.model !== agent.model || (last.effort ?? "") !== (agent.effort ?? ""));
   return (
     <div
       ref={box}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
-      }}
-      className="relative h-full min-h-0 overflow-y-auto overscroll-contain"
+      onScroll={onScroll}
+      className="relative h-full min-h-0 overflow-y-auto overscroll-contain [overflow-anchor:none]"
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 pb-10 pt-5">
-        {total > turns.length && <p className="m-0 text-center text-[12px] text-muted-foreground">{total - turns.length} earlier turn(s) are not shown here.</p>}
+        {turns.length > 0 && <ChatHistoryStart history={history} box={box} />}
         {turns.length === 0 && <p className="m-0 py-10 text-center text-[13px] text-muted-foreground">No turn has started yet.</p>}
         {turns.map((t, i) => {
           const prev = turns[i - 1];

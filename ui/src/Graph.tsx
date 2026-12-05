@@ -451,7 +451,7 @@ function NowList({ nodes, graphNodes, picked, scope, pick }: { nodes: GraphNode[
       if (n.spec && n.created) created.set(n.spec, Math.min(created.get(n.spec) ?? Infinity, n.created));
     }
     const sorted = [...nodes].sort((a, b) => (created.get(b.spec) ?? b.created ?? 0) - (created.get(a.spec) ?? a.created ?? 0) ||
-      a.spec.localeCompare(b.spec) || (b.created ?? 0) - (a.created ?? 0) || a.id.localeCompare(b.id));
+      (a.spec ?? "").localeCompare(b.spec ?? "") || (b.created ?? 0) - (a.created ?? 0) || a.id.localeCompare(b.id));
     return [
       { key: "running", label: "Running", tasks: sorted.filter((n) => n.state === "running") },
       { key: "lead", label: "Ready for the lead", tasks: sorted.filter((n) => n.state === "ready" && n.agent === "lead") },
@@ -553,7 +553,7 @@ function GraphPage({ project, g, all, item, scope, open, openSpec, now }: {
   const clearPath = { area: null, change: null, focus: null, steps: null };
   const close = () => navigate({ change }, null);
   const pick = (n: GraphNode, jump = false) => {
-    if (jump && large) navigate({ ...clearPath, change: n.spec, view: null }, n.id);
+    if (jump && large) navigate({ ...clearPath, change: n.spec ?? "", view: null }, n.id);
     else navigate({}, n.id);
   };
 
@@ -564,7 +564,7 @@ function GraphPage({ project, g, all, item, scope, open, openSpec, now }: {
       && (!spec || (n.spec || NO_SPEC_VALUE) === spec)
       && (!search || n.id.toLowerCase().includes(search) || n.title.toLowerCase().includes(search)));
   }, [g.nodes, state, agent, spec, q]);
-  const scoped = useMemo(() => filtered.filter((n) => change !== null ? n.spec === change : area === null || areaOf(n.spec) === area), [filtered, change, area]);
+  const scoped = useMemo(() => filtered.filter((n) => change !== null ? (n.spec ?? "") === change : area === null || areaOf(n.spec) === area), [filtered, change, area]);
   const graphIndex = useMemo(() => ({ byId, users }), [byId, users]);
   const chain = useMemo(() => focus ? related(graphIndex, focus.id, steps) : null, [graphIndex, focus, steps]);
   const canWiden = useMemo(() => focus && chain && related(graphIndex, focus.id, steps + 1).size > chain.size, [graphIndex, focus, steps, chain]);

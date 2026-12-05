@@ -13,13 +13,14 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/knowns/tabs";
 import { SegmentedControl } from "@/components/ui/knowns/segmented-control";
 import { ThemeToggle } from "@/components/ui/knowns/theme-toggle";
 import { cn } from "@/lib/knowns/utils";
-import { ago, clock, dateTime, k, readRoute, routeOf, span, useNow, usePoll, useStream, viewRoute, type AgentDetail, type AgentState, type AgentSummary, type Backend, type Project, type Route, type TeamEvent, type TeamState, type View } from "./api";
+import { agentUrl, useJson, type AgentInfo, ago, clock, dateTime, k, readRoute, routeOf, span, useNow, usePoll, useStream, viewRoute, type AgentDetail, type AgentState, type AgentSummary, type Backend, type Project, type Route, type TeamEvent, type TeamState, type View } from "./api";
 import { AgentLogo, Chat, backendName, modelLine, type ChatScope } from "./Chat";
 import { AnswerBox, Composer, LeadNote, NewAgent, RuleBox } from "./Controls";
 import { GraphView } from "./Graph";
 import { Overview } from "./Overview";
 import { Specs } from "./Specs";
 import { Transcript } from "./Transcript";
+import { useChatHistory } from "./chat-history";
 
 const DOT: Record<AgentState, StatusDotState> = { running: "busy", starting: "busy", pending: "blocked", waiting: "blocked", failed: "failed", stopped: "idle", idle: "idle" };
 const TONE: Record<StatusDotState, "neutral" | "info" | "warning" | "danger" | "success"> = { idle: "neutral", busy: "info", blocked: "warning", failed: "danger", finished: "success" };
@@ -312,9 +313,14 @@ function AgentPane({ project, detail, now, scope }: { project: string; detail: A
   const [tab, setTab] = useState("chat");
   const [info, setInfo] = useState(false);
   const a = detail.agent;
-  const open = detail.questions.filter((q) => !q.answer);
-  const first = detail.turns.find((t) => t.full_prompt);
-  const prompts = detail.turns.reduce((n, t) => n + t.messages.length, 0);
+  const history = useChatHistory(project, a.name, detail.page);
+  const { data: extra } = useJson<AgentInfo>(
+    ["prompts", "questions", "memory"].includes(tab) ? agentUrl(project, a.name, { view: "info" }) : null,
+    detail.agent,
+  );
+  const questions = extra?.questions ?? a.open_questions;
+  const open = a.open_questions;
+  const prompts = history.turns.reduce((n, t) => n + t.messages.length, 0);
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex flex-none flex-col gap-2 border-b border-border px-5 pb-0 pt-3">
@@ -347,20 +353,20 @@ function AgentPane({ project, detail, now, scope }: { project: string; detail: A
         {tab === "chat" && (
           <div className="flex h-full min-h-0 flex-col">
             <div className="min-h-0 flex-1">
-              <Chat agent={a} turns={detail.turns} total={detail.total_turns} scope={scope} />
+              <Chat agent={a} history={history} scope={scope} />
             </div>
             {scope.controls && <Composer project={project} agent={a.name} running={a.state === "running" || a.state === "starting"} waiting={open.length > 0} />}
           </div>
         )}
         {tab === "terminal" && (
           <div className="h-full min-h-0 p-4">
-            <Transcript agent={a} turns={detail.turns} total={detail.total_turns} />
+            <Transcript agent={a} history={history} project={project} />
           </div>
         )}
         {tab === "prompts" && (
           <div className="relative h-full overflow-y-auto">
             <div className="mx-auto flex max-w-3xl flex-col gap-3 p-5">
-              {detail.turns.flatMap((t) =>
+              {history.turns.flatMap((t) =>
                 t.messages.map((m, i) => (
                   <Card key={`${t.turn}-${i}`}>
                     <CardHeader>
@@ -375,21 +381,21 @@ function AgentPane({ project, detail, now, scope }: { project: string; detail: A
                   </Card>
                 )),
               )}
-              {first?.full_prompt && (
+              {extra?.full_prompt && (
                 <details className="rounded-2xl border border-border bg-card px-5 py-3 text-[13px]">
                   <summary className="cursor-pointer font-medium">Everything the agent was told at the start of its thread (rules, teammates, memory, context, brief)</summary>
-                  <div className="pt-3"><Pre>{first.full_prompt}</Pre></div>
+                  <div className="pt-3"><Pre>{extra.full_prompt}</Pre></div>
                 </details>
               )}
-              {detail.turns.length === 0 && <Empty size="sm" title="No prompts yet" description="The first brief appears here when the agent's first turn starts." />}
+              {history.turns.length === 0 && <Empty size="sm" title="No prompts yet" description="The first brief appears here when the agent's first turn starts." />}
             </div>
           </div>
         )}
         {tab === "questions" && (
           <div className="relative h-full overflow-y-auto">
             <div className="mx-auto flex max-w-3xl flex-col gap-3 p-5">
-              {detail.questions.length === 0 && <Empty size="sm" title="No questions" description="When this agent asks the lead something, the question and the answer show up here." />}
-              {detail.questions.map((q) => (
+              {questions.length === 0 && <Empty size="sm" title="No questions" description="When this agent asks the lead something, the question and the answer show up here." />}
+              {questions.map((q) => (
                 <Card key={q.qid}>
                   <CardHeader>
                     <CardTitle className="flex items-center gap-2 text-[13px]">
@@ -411,8 +417,8 @@ function AgentPane({ project, detail, now, scope }: { project: string; detail: A
         {tab === "memory" && (
           <div className="relative h-full overflow-y-auto">
             <div className="mx-auto max-w-3xl p-5">
-              {detail.memory.trim() ? (
-                <Card><CardContent className="pt-4.5"><Pre>{detail.memory}</Pre></CardContent></Card>
+              {extra?.memory.trim() ? (
+                <Card><CardContent className="pt-4.5"><Pre>{extra.memory}</Pre></CardContent></Card>
               ) : (
                 <Empty size="sm" title="Nothing remembered yet" description="Facts the agent saves with `team remember` survive when its thread is replaced by a fresh one." />
               )}

@@ -109,6 +109,9 @@ export interface AgentSummary {
 }
 
 export interface Entry {
+  cursor?: string;
+  output_truncated?: boolean;
+  truncated?: boolean;
   ts: number;
   /** When a command, edit or tool call finished. */
   ended?: number;
@@ -137,6 +140,8 @@ export interface Entry {
 }
 
 export interface TurnMessage {
+  cursor?: string;
+  truncated?: boolean;
   /** "lead", or the name of the teammate that sent it. */
   sender: string;
   text: string;
@@ -402,13 +407,70 @@ export interface TeamState {
   events: TeamEvent[];
 }
 
-export interface AgentDetail {
-  now: number;
-  agent: AgentSummary;
+export interface ChatPage {
   turns: Turn[];
+  before: string | null;
+  first: string | null;
+  last: string | null;
+}
+
+export interface AgentDetail {
+  agent: AgentSummary;
   total_turns: number;
+  page: ChatPage;
+}
+
+export interface AgentInfo {
   memory: string;
   questions: Question[];
+  full_prompt: string;
+}
+
+export function agentUrl(project: string, agent: string, query: Record<string, string>) {
+  return "/api/agent?" + new URLSearchParams({ project, name: agent, ...query });
+}
+
+function compareChatCursor(a: string, b: string) {
+  const [turnA, rowA] = a.split(":").map(Number);
+  const [turnB, rowB] = b.split(":").map(Number);
+  return turnA - turnB || rowA - rowB;
+}
+
+async function catchUpChat(project: string, agent: string, before: string, after: string, signal: AbortSignal, merge: (turns: Turn[]) => void) {
+  let cursor: string | null = before;
+  while (cursor && compareChatCursor(cursor, after) > 0 && !signal.aborted) {
+    try {
+      const response = await fetch(agentUrl(project, agent, { before: cursor }), { signal });
+      if (!response.ok) throw new Error(String(response.status));
+      const page: ChatPage = await response.json();
+      const newer = (row: { cursor?: string }) => !!row.cursor && compareChatCursor(row.cursor, after) > 0;
+      merge(page.turns.map((turn) => ({
+        ...turn, messages: turn.messages.filter(newer), entries: turn.entries.filter(newer),
+      })).filter((turn) => turn.messages.length || turn.entries.length));
+      cursor = page.before === cursor ? null : page.before;
+    } catch {
+      if (!signal.aborted) await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+}
+
+export function mergeChatTurns(current: Turn[], incoming: Turn[], preferCurrent = false): Turn[] {
+  const byTurn = new Map(current.map((turn) => [turn.turn, turn]));
+  function mergeRows<T extends { cursor?: string }>(older: T[], newer: T[]) {
+    const rows = new Map(older.map((row) => [row.cursor, row]));
+    for (const row of newer) rows.set(row.cursor, row);
+    return [...rows.values()].sort((a, b) => compareChatCursor(a.cursor ?? "", b.cursor ?? ""));
+  }
+  for (const turn of incoming) {
+    const previous = byTurn.get(turn.turn);
+    if (!previous) {
+      byTurn.set(turn.turn, turn);
+      continue;
+    }
+    const [older, newer] = preferCurrent ? [turn, previous] : [previous, turn];
+    byTurn.set(turn.turn, { ...newer, messages: mergeRows(older.messages, newer.messages), entries: mergeRows(older.entries, newer.entries) });
+  }
+  return [...byTurn.values()].sort((a, b) => a.turn - b.turn);
 }
 
 /** Poll a JSON endpoint. Keeps the last good answer while a request is in flight or fails. */
@@ -469,6 +531,8 @@ export function useStream(
     lastProject.current = project;
     setDetail(null);
     if (!project) return;
+    const abort = new AbortController();
+    let tip: string | null = null;
     const es = new EventSource(`/api/stream?project=${encodeURIComponent(project)}${agent ? `&agent=${encodeURIComponent(agent)}` : ""}${want ? `&want=${want}` : ""}`);
     es.onopen = () => setLive(true);
     es.onerror = () => setLive(false); // the browser reconnects by itself
@@ -476,11 +540,35 @@ export function useStream(
       setTeam(JSON.parse((e as MessageEvent).data));
       setLive(true);
     });
-    es.addEventListener("agent", (e) => setDetail(JSON.parse((e as MessageEvent).data)));
+    es.addEventListener("agent", (e) => {
+      const incoming: AgentDetail = JSON.parse((e as MessageEvent).data);
+      const { first, last } = incoming.page;
+      if (agent && tip && first && compareChatCursor(first, tip) > 0) {
+        void catchUpChat(project, agent, first, tip, abort.signal, (turns) => {
+          if (abort.signal.aborted) return;
+          setDetail((prior) => prior ? {
+            ...prior, page: { ...prior.page, turns: mergeChatTurns(prior.page.turns, turns, true) },
+          } : prior);
+        });
+      }
+      if (last) tip = last;
+      setDetail((prior) => prior ? {
+        ...incoming,
+        page: {
+          ...incoming.page,
+          turns: mergeChatTurns(prior.page.turns, incoming.page.turns),
+          before: prior.page.first ? prior.page.before : incoming.page.before,
+          first: prior.page.first ?? first,
+        },
+      } : incoming);
+    });
     es.addEventListener("specs", (e) => setSpecs(JSON.parse((e as MessageEvent).data)));
     es.addEventListener("graphs", (e) => setGraphs(JSON.parse((e as MessageEvent).data)));
     es.addEventListener("overview", (e) => setOverview(JSON.parse((e as MessageEvent).data)));
-    return () => es.close();
+    return () => {
+      abort.abort();
+      es.close();
+    };
   }, [project, agent, want]);
   return { team, detail, live, specs, graphs, overview };
 }

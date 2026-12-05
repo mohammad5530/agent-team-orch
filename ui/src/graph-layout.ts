@@ -2,7 +2,7 @@ import type { GraphNode, NodeState } from "./api";
 
 export const SUMMARY_THRESHOLD = 150;
 export const NO_SPEC = "No spec change";
-export const areaOf = (spec: string) => spec.split("-", 1)[0];
+export const areaOf = (spec?: string | null) => (spec ?? "").split("-", 1)[0];
 export const waitsForLead = (n: GraphNode) => n.state === "review" || (n.state === "ready" && n.agent === "lead");
 
 export function taskCounts(nodes: GraphNode[]) {
@@ -27,7 +27,7 @@ export interface GraphGroup extends LayoutNode {
 }
 
 export function groupTasks(nodes: GraphNode[], byArea: boolean): GraphGroup[] {
-  const key = (n: GraphNode) => byArea ? areaOf(n.spec) : n.spec;
+  const key = (n: GraphNode) => byArea ? areaOf(n.spec) : (n.spec ?? "");
   const byId = new Map(nodes.map((n) => [n.id, key(n)]));
   const groups = new Map<string, { tasks: GraphNode[]; deps: Set<string> }>();
   for (const n of nodes) {

@@ -442,6 +442,10 @@ team dag set --accept harness|manual [-g ID]
 
 ## The owner and the dashboard
 
+Agent Chat and Terminal start with the latest messages. Scroll to the top
+to load earlier messages. Use **Show all output** to fetch a truncated
+tool result.
+
 `team app` opens the dashboard, starting its server in the background if
 needed (`team serve` runs it in the foreground; `--read-only` removes the
 controls). It is live. Every page has its own address; give the owner the
