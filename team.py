@@ -122,6 +122,7 @@ NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 PROJECT = None          # current project id
 AGENTS = None           # its agents folder
+_request = threading.local()
 ACTING = None           # "owner" while the dashboard server carries out something its user did
 CONTROLS = True         # whether the dashboard may act at all (team serve --read-only turns it off)
 RESERVED = ("owner", "lead", "autopilot")      # not agent names: they sign history and events
@@ -230,11 +231,11 @@ class locked:
 
 def actor():
     """Who is acting: the owner on the dashboard, the agent whose turn this is, or the lead."""
-    return ACTING or os.environ.get("TEAM_AGENT") or "lead"
+    return acting_as() or os.environ.get("TEAM_AGENT") or "lead"
 
 
 def diagnostic_path(kind):
-    base = HOME if kind == "server" else PROJECTS / PROJECT
+    base = HOME if kind == "server" else PROJECTS / current_project()
     return base / "logs" / f"{kind}.log"
 
 
@@ -243,7 +244,7 @@ def diagnostic(kind, event, *, level=logging.INFO, error=None, **fields):
     threshold = getattr(logging, os.environ.get("TEAM_LOG_LEVEL", "INFO").upper(), logging.INFO)
     if not isinstance(threshold, int):
         threshold = logging.INFO
-    if level < threshold or (kind != "server" and PROJECT is None):
+    if level < threshold or (kind != "server" and current_project() is None):
         return
     if error is not None:
         fields["exception"] = type(error).__name__
@@ -270,7 +271,7 @@ def cmd_logs(args):
         die("choose a server, runner or dag log")
     if type(args.lines) is not int or args.lines < 0:
         die("log line count must be non-negative")
-    if args.kind != "server" and PROJECT is None:
+    if args.kind != "server" and current_project() is None:
         resolve_project(getattr(args, "project", None))
     path = diagnostic_path(args.kind)
     if not path.is_file():
@@ -386,11 +387,35 @@ def use_project(pid):
     global PROJECT, AGENTS
     if not (PROJECTS / pid / "project.json").exists():
         die(f"no project {pid!r} (see: team project list)")
-    PROJECT, AGENTS = pid, PROJECTS / pid / "agents"
+    agents = PROJECTS / pid / "agents"
+    if hasattr(_request, "project"):
+        _request.project, _request.agents = pid, agents
+    else:
+        PROJECT, AGENTS = pid, agents
+
+
+def current_project():
+    return getattr(_request, "project", PROJECT)
+
+
+def current_agents():
+    return getattr(_request, "agents", AGENTS)
+
+
+def acting_as():
+    return getattr(_request, "actor", ACTING)
+
+
+def set_actor(role):
+    global ACTING
+    if hasattr(_request, "project"):
+        _request.actor = role
+    else:
+        ACTING = role
 
 
 def project_info():
-    return read_json(PROJECTS / PROJECT / "project.json") or {}
+    return read_json(PROJECTS / current_project() / "project.json") or {}
 
 
 def autopilot_creates_agents(project):
@@ -426,7 +451,7 @@ def on_off(value):
 
 
 def cmd_project_scheduling(args):
-    path = PROJECTS / PROJECT / "project.json"
+    path = PROJECTS / current_project() / "project.json"
     with locked(path):
         p = project_info()
         set_scheduling_options(p, args.creates_agents, args.group_caps)
@@ -436,7 +461,7 @@ def cmd_project_scheduling(args):
 
 
 def rules_path():
-    return PROJECTS / PROJECT / "RULES.md"
+    return PROJECTS / current_project() / "RULES.md"
 
 
 def resolve_project(explicit):
@@ -497,7 +522,7 @@ def cmd_project(args):
             if not re.fullmatch(r"[0-9]+", number):
                 die("group caps use NAME=N (0 holds the group) or NAME=off (no cap)")
             caps[name] = int(number)
-        path = PROJECTS / PROJECT / "project.json"
+        path = PROJECTS / current_project() / "project.json"
         with locked(path):
             p = project_info()
             set_scheduling_options(p, args.autopilot_creates_agents, caps)
@@ -550,13 +575,13 @@ def cmd_project(args):
 # ------------------------------------------------------------ agent state
 
 def agent_dir(name):
-    return AGENTS / name
+    return current_agents() / name
 
 
 def all_agents():
     out = []
-    if AGENTS and AGENTS.is_dir():
-        for d in sorted(AGENTS.iterdir()):
+    if current_agents() and current_agents().is_dir():
+        for d in sorted(current_agents().iterdir()):
             a = read_json(d / "agent.json")
             if a:
                 out.append(a)
@@ -566,7 +591,7 @@ def all_agents():
 def load_agent(name):
     a = read_json(agent_dir(name) / "agent.json")
     if not a:
-        die(f"no agent named {name!r} in project {PROJECT} (see: team list)")
+        die(f"no agent named {name!r} in project {current_project()} (see: team list)")
     return a
 
 
@@ -578,15 +603,15 @@ def emit(name, kind, **data):
     """An event for the lead, written into the agent's own out/ folder."""
     d = agent_dir(name) / "out"
     d.mkdir(parents=True, exist_ok=True)
-    ev = dict(kind=kind, agent=name, project=PROJECT, ts=time.time(), **data)
+    ev = dict(kind=kind, agent=name, project=current_project(), ts=time.time(), **data)
     atomic_write(d / f"{time.time_ns()}-{kind}.json", json.dumps(ev, indent=2))
     return ev
 
 
 def out_dirs():
     """Where events for the lead are written: one folder per agent, and one for the owner."""
-    dirs = [d / "out" for d in AGENTS.iterdir()] if AGENTS.is_dir() else []
-    return dirs + [PROJECTS / PROJECT / "owner" / "out", graph_lead_out()]
+    dirs = [d / "out" for d in current_agents().iterdir()] if current_agents().is_dir() else []
+    return dirs + [PROJECTS / current_project() / "owner" / "out", graph_lead_out()]
 
 
 def unread_events():
@@ -683,10 +708,10 @@ def running_label(turn, quiet=0):
     return f"running turn {turn['turn']} ({elapsed})"
 
 
-def state_of(a, show_quiet=False):
+def state_of(a, show_quiet=False, *, dashboard=None):
     """(code, label): code is one of running, starting, pending, waiting, failed, stopped, idle."""
     name = a["name"]
-    t = active_turn(name)
+    t = active_turn(name) if dashboard is None else dashboard[0]
     if t:
         quiet = running_activity(a, t)[0] if show_quiet else 0
         return "running", running_label(t, quiet)
@@ -697,9 +722,10 @@ def state_of(a, show_quiet=False):
             group = a.get("group")
             return "pending", f"waiting for a slot in group {group}" if group else "waiting for a turn slot"
         return "starting", "starting"
-    if pending(name):
+    queued = pending(name) if dashboard is None else dashboard[1]
+    if queued:
         return "pending", "message pending (no runner)"
-    if open_questions(name):
+    if open_questions(name) if dashboard is None else dashboard[2]:
         return "waiting", "waiting on lead"
     if a.get("last_status") in ("failed", "stopped"):
         return a["last_status"], a["last_status"]
@@ -850,7 +876,7 @@ def gather_images(args):
 
 
 def spawn_runner(name, env):
-    cmd = [sys.executable, str(TOOL_DIR / "team.py"), "-p", PROJECT, "_run", name]
+    cmd = [sys.executable, str(TOOL_DIR / "team.py"), "-p", current_project(), "_run", name]
     with open(agent_dir(name) / "runner.log", "ab") as log:
         kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(HOME), env=env)
         if os.name == "nt":
@@ -869,14 +895,14 @@ def start_runner(name):
     """Start the detached process that runs the agent's turns."""
     if runner_pid(name):
         return
-    env = dict(os.environ, AGENT_TEAM_HOME=str(HOME), TEAM_PROJECT=PROJECT)
+    env = dict(os.environ, AGENT_TEAM_HOME=str(HOME), TEAM_PROJECT=current_project())
     env.pop("TEAM_AGENT", None)      # the runner acts for nobody; each turn names its own agent
     if os.name == "nt":
         # Through a helper that exits at once, so the runner has no living parent: stopping whatever
         # started it together with its process tree (a lead's shell, the dashboard server, another
         # agent's turn) must not end this agent's turn with it.
         try:
-            subprocess.run([sys.executable, str(TOOL_DIR / "team.py"), "-p", PROJECT, "_detach", name],
+            subprocess.run([sys.executable, str(TOOL_DIR / "team.py"), "-p", current_project(), "_detach", name],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            cwd=str(HOME), env=env, creationflags=NO_WINDOW, timeout=30)
             return
@@ -892,7 +918,7 @@ def me(args):
     if not name:
         die("this command is for agents: TEAM_AGENT is not set (or pass --as NAME)")
     if not (agent_dir(name) / "agent.json").exists():
-        die(f"no agent named {name!r} in project {PROJECT}")
+        die(f"no agent named {name!r} in project {current_project()}")
     return name
 
 
@@ -916,7 +942,7 @@ def preamble(a):
     elif a.get("backend") == "antigravity":
         shell = ("\nYour shell does not always start in your working directory: begin every shell command by "
                  "changing to it (`cd` or `Set-Location`), and give files by their full path.")
-    return f"""You are "{name}", an agent on the {proj.get('name', PROJECT)} team.
+    return f"""You are "{name}", an agent on the {proj.get('name', current_project())} team.
 Role: {a.get('role') or 'builder'}
 Working directory: {a['cwd']}{shell}
 Project root: {proj.get('root', '')}
@@ -1049,7 +1075,7 @@ def team_mcp(name):
     if os.environ.get("TEAM_NO_MCP"):
         return None
     return dict(command=sys.executable, args=[str(TOOL_DIR / "team.py"), "mcp"],
-                env=dict(TEAM_AGENT=name, TEAM_PROJECT=PROJECT, AGENT_TEAM_HOME=str(HOME),
+                env=dict(TEAM_AGENT=name, TEAM_PROJECT=current_project(), AGENT_TEAM_HOME=str(HOME),
                          PYTHONIOENCODING="utf-8"))
 
 
@@ -1286,7 +1312,7 @@ def reserve_turn(name, slot, held=None):
     if held is None:
         held = {}
     held.setdefault("since", time.time())
-    with locked(PROJECTS / PROJECT / "turn-slots"):
+    with locked(PROJECTS / current_project() / "turn-slots"):
         p = project_info()
         caps = p.get("group_caps") or {}
         total_cap = int(os.environ.get("TEAM_MAX_RUNNING") or p.get("max_running", DEFAULT_MAX_RUNNING))
@@ -1456,7 +1482,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
                           for m in msgs])
     atomic_write(base.with_suffix(".meta.json"), json.dumps(meta, indent=2))
 
-    env = dict(os.environ, TEAM_AGENT=name, TEAM_PROJECT=PROJECT, AGENT_TEAM_HOME=str(HOME),
+    env = dict(os.environ, TEAM_AGENT=name, TEAM_PROJECT=current_project(), AGENT_TEAM_HOME=str(HOME),
                TEAM_PYTHON=sys.executable,
                PATH=str(TOOL_DIR) + os.pathsep + os.environ.get("PATH", ""))
     for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
@@ -1500,7 +1526,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
             spent = sum((x.get("usage") or {}).get(k, 0) for x in all_agents() for k in ("input_tokens", "output_tokens"))
             if spent >= budget:
                 raise RuntimeError(f"the project's token budget is used up ({spent:,} of {budget:,} tokens). "
-                                   f"Raise it with: team project set {PROJECT} --token-budget N")
+                                   f"Raise it with: team project set {current_project()} --token-budget N")
         mine = sum((a.get("usage") or {}).get(k, 0) for k in ("input_tokens", "output_tokens"))
         if lim.get("token_budget") and mine >= int(lim["token_budget"]):
             raise RuntimeError(f"{name} has used its token budget ({mine:,} of {int(lim['token_budget']):,} tokens). "
@@ -1740,7 +1766,7 @@ def run_agent(name):
 def make_worktree(name, branch=None):
     """A git worktree of the project for one agent, outside the repository, on its own branch."""
     root = project_info()["root"]
-    wt = PROJECTS / PROJECT / "worktrees" / name
+    wt = PROJECTS / current_project() / "worktrees" / name
     if wt.exists():
         die(f"{wt} already exists; remove it (git worktree remove) or pass --cwd instead")
     wt.parent.mkdir(parents=True, exist_ok=True)
@@ -1776,8 +1802,8 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
     proj = project_info()            # the project's defaults apply where the lead names no model or effort
     allowed = proj.get("allowed_backends")
     if allowed and backend not in allowed:
-        die(f"project {PROJECT} allows only these backends: {', '.join(allowed)} "
-            f"(change with: team project set {PROJECT} --backends ...)")
+        die(f"project {current_project()} allows only these backends: {', '.join(allowed)} "
+            f"(change with: team project set {current_project()} --backends ...)")
     if cwd and not Path(cwd).resolve().is_dir():
         die(f"working directory does not exist: {Path(cwd).resolve()}")
     read_dirs = [str(Path(d).resolve()) for d in (read_dirs or [])]
@@ -1934,7 +1960,7 @@ def fmt_usage(u):
 def cmd_list(args):
     agents = all_agents()
     if not agents:
-        print(f"no agents in {PROJECT} yet (team spawn NAME --role ... TEXT)")
+        print(f"no agents in {current_project()} yet (team spawn NAME --role ... TEXT)")
         return
     want = getattr(args, "group", None)
     if want:
@@ -2602,7 +2628,7 @@ def cmd_memory(args):
 def cmd_rm(args):
     load_agent(args.name)
     need_idle(args.name)
-    arch = PROJECTS / PROJECT / "archive"
+    arch = PROJECTS / current_project() / "archive"
     arch.mkdir(parents=True, exist_ok=True)
     shutil.move(str(agent_dir(args.name)), str(arch / f"{args.name}-{time.strftime('%Y%m%d-%H%M%S')}"))
     print(f"archived {args.name} under {arch}")
@@ -2779,7 +2805,7 @@ def parse_tasks(text):
 
 
 def spec_state_path(cid):
-    return PROJECTS / PROJECT / "specs" / f"{cid}.json"
+    return PROJECTS / current_project() / "specs" / f"{cid}.json"
 
 
 def change_base(name):
@@ -2955,7 +2981,7 @@ def spec_detail(kind, sid):
 def specs_sig():
     """Changes whenever a file under openspec/ or a change's place on the board changes."""
     parts = []
-    for base in (spec_root(), PROJECTS / PROJECT / "specs"):
+    for base in (spec_root(), PROJECTS / current_project() / "specs"):
         for root, dirs, files in os.walk(base):
             dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
             for f in files:
@@ -2995,7 +3021,7 @@ def open_change(cid):
 
 def tell_lead(kind, **data):
     """An agent changed a spec or the work graph: it goes to the lead's inbox and on the feed."""
-    if ACTING == "owner":
+    if acting_as() == "owner":
         emit_owner(kind, **data)
         return
     name = os.environ.get("TEAM_AGENT")
@@ -3507,19 +3533,19 @@ SPAWN_KEYS = ("backend", "model", "effort", "sandbox", "role", "cwd", "network",
 
 
 def graph_path(gid):
-    return PROJECTS / PROJECT / "graphs" / f"{gid}.json"
+    return PROJECTS / current_project() / "graphs" / f"{gid}.json"
 
 
 def graph_lock():
-    return locked(PROJECTS / PROJECT / "graphs" / "schedule")
+    return locked(PROJECTS / current_project() / "graphs" / "schedule")
 
 
 def graph_lead_out():
-    return PROJECTS / PROJECT / "lead" / "out"
+    return PROJECTS / current_project() / "lead" / "out"
 
 
 def all_graphs():
-    d = PROJECTS / PROJECT / "graphs"
+    d = PROJECTS / current_project() / "graphs"
     return [g for g in (read_json(f) for f in sorted(d.glob("*.json"))) if g] if d.is_dir() else []
 
 
@@ -3528,7 +3554,7 @@ def load_graph(gid):
         die("work graph ids are lowercase letters, digits and dashes")
     g = read_json(graph_path(gid))
     if not g:
-        die(f"no work graph {gid!r} in project {PROJECT} (create it with: team dag new -g {gid} --title ...)")
+        die(f"no work graph {gid!r} in project {current_project()} (create it with: team dag new -g {gid} --title ...)")
     return g
 
 
@@ -3644,7 +3670,7 @@ def graph_view(g, full=False, summary=False):
 
 
 def graphs_sig():
-    d = PROJECTS / PROJECT / "graphs"
+    d = PROJECTS / current_project() / "graphs"
     parts = []
     try:
         with os.scandir(d) as it:
@@ -3907,7 +3933,7 @@ def notify_ready_for_lead(g, n):
     # The same node keeps its identity after its inbox event moves to read/.
     name = f"{g['id']}.{n['id']}.{n.get('created', 0)}.json"
     if not (out / name).exists() and not (out / "read" / name).exists():
-        ev = dict(kind="dag", agent="lead", project=PROJECT, ts=time.time(), graph=g["id"], node=n["id"],
+        ev = dict(kind="dag", agent="lead", project=current_project(), ts=time.time(), graph=g["id"], node=n["id"],
                   status="ready", text=f"{n['title']}: ready for the lead")
         atomic_write(out / name, json.dumps(ev, indent=2))
 
@@ -4578,7 +4604,7 @@ def cmd_status(args):
             groups[group] = groups.get(group, 0) + 1
     words = dict(running="working", starting="starting", waiting="waiting on you", pending="message pending",
                  failed="failed", stopped="stopped", idle="idle")
-    print(f"{p.get('name', PROJECT)} · {p.get('root', '')}")
+    print(f"{p.get('name', current_project())} · {p.get('root', '')}")
     print(f"Agents: {len(ags)}" + "".join(f" · {n} {words.get(s, s)}" for s, n in sorted(states.items(), key=lambda x: -x[1])))
     for name, label in running:
         print(f"  {name}: {label}")
@@ -4622,7 +4648,7 @@ LIMIT_LISTS = ("allow_paths", "deny_paths", "deny_commands")
 
 
 def group_rules_path(group):
-    return PROJECTS / PROJECT / "rules" / f"{group}.md"
+    return PROJECTS / current_project() / "rules" / f"{group}.md"
 
 
 def agent_rules_path(name):
@@ -4720,7 +4746,7 @@ def command_breach(a, command):
                     args = parse_cli(argv)
                 except SystemExit:
                     continue
-            refusal = agent_command_refusal(args, a.get("name"), PROJECT)
+            refusal = agent_command_refusal(args, a.get("name"), current_project())
             if refusal:
                 return refusal + ". Ask the lead."
     return None
@@ -4903,12 +4929,12 @@ def turn_breaches(a, changed):
 
 def policy():
     """How far the lead may go without asking the owner. Empty: no ceiling."""
-    return read_json(PROJECTS / PROJECT / "policy.json", {}) or {}
+    return read_json(PROJECTS / current_project() / "policy.json", {}) or {}
 
 
 def policy_refusal(sandbox=None, network=False, model=None, new_agent=False):
     """What the owner's policy does not allow in this, or None. The owner is not bound by it."""
-    if ACTING == "owner":
+    if acting_as() == "owner":
         return None
     p = policy()
     cap = p.get("max_sandbox")
@@ -4926,7 +4952,7 @@ def policy_refusal(sandbox=None, network=False, model=None, new_agent=False):
 
 
 def requests_dir():
-    return PROJECTS / PROJECT / "requests"
+    return PROJECTS / current_project() / "requests"
 
 
 def all_requests():
@@ -4964,8 +4990,8 @@ def decide_request(rid, approve, note=""):
         die(f"{req['id']} was already {req['status']}")
     done = ""
     if approve:
-        act, was = req.get("action") or {}, ACTING
-        ACTING = "owner"             # the owner's word: the policy does not bind it
+        act, was = req.get("action") or {}, acting_as()
+        set_actor("owner")             # the owner's word: the policy does not bind it
         try:
             if act.get("do") == "spawn":
                 create_agent(act["name"], act["text"], context=act.get("context"), images=act.get("images"),
@@ -4977,7 +5003,7 @@ def decide_request(rid, approve, note=""):
                 save_agent(a)
                 done = f"{act['name']} is changed: " + ", ".join(f"{k} {v}" for k, v in (act.get("changes") or {}).items())
         finally:
-            ACTING = was
+            set_actor(was)
     req.update(status="approved" if approve else "refused", decided=time.time(), note=note or "", done=done)
     atomic_write(path, json.dumps(req, indent=2))
     emit_owner("request", id=req["id"], status=req["status"],
@@ -5080,7 +5106,7 @@ def cmd_policy(args):
         if args.models is not None:
             p["models"] = [m.strip() for m in args.models.split(",") if m.strip()] or None
         p = {k: v for k, v in p.items() if v is not None}
-        atomic_write(PROJECTS / PROJECT / "policy.json", json.dumps(p, indent=2))
+        atomic_write(PROJECTS / current_project() / "policy.json", json.dumps(p, indent=2))
         emit_owner("owner_did", text="The policy was changed (--owner): " + json.dumps(p))
     print(json.dumps(p, indent=2) if p else "no policy: the lead may grant any permissions, any model, any number of agents")
 
@@ -5114,7 +5140,7 @@ NOTE_KEYS = re.compile(r"note|text|title|label|comment|descr|caption|heading|con
 
 
 def artifacts_dir():
-    return PROJECTS / PROJECT / "artifacts"
+    return PROJECTS / current_project() / "artifacts"
 
 
 def all_artifacts():
@@ -5126,7 +5152,7 @@ def all_artifacts():
 def load_artifact(aid):
     a = read_json(artifacts_dir() / aid / "artifact.json") if NAME_RE.match(aid or "") else None
     if not a:
-        die(f"no artifact {aid!r} in project {PROJECT} (see: team artifact list)")
+        die(f"no artifact {aid!r} in project {current_project()} (see: team artifact list)")
     return a
 
 
@@ -5398,9 +5424,9 @@ def cmd_artifact(args):
 
 def emit_owner(kind, **data):
     """An event from the owner (the dashboard) for the lead."""
-    d = PROJECTS / PROJECT / "owner" / "out"
+    d = PROJECTS / current_project() / "owner" / "out"
     d.mkdir(parents=True, exist_ok=True)
-    ev = dict(kind=kind, agent="owner", project=PROJECT, ts=time.time(), **data)
+    ev = dict(kind=kind, agent="owner", project=current_project(), ts=time.time(), **data)
     atomic_write(d / f"{time.time_ns()}-{kind}.json", json.dumps(ev, indent=2))
     return ev
 
@@ -5546,7 +5572,7 @@ def owner_act(action, a):
         if "max_agents" in a:
             p["max_agents"] = int(a["max_agents"] or 0) or None
         p = {k: v for k, v in p.items() if v is not None}
-        atomic_write(PROJECTS / PROJECT / "policy.json", json.dumps(p, indent=2))
+        atomic_write(PROJECTS / current_project() / "policy.json", json.dumps(p, indent=2))
         emit_owner("owner_did", text="The owner set the policy: " + (", ".join(f"{k} {v}" for k, v in p.items()) or "no ceiling"))
         return done("The policy is set. What the lead asks for beyond it comes here as a request.")
     if action in ("request_approve", "request_deny"):
@@ -6026,19 +6052,60 @@ def effort_label(a):
     return ""
 
 
+def dashboard_stamp(path):
+    try:
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=256)
+def cached_dashboard_questions(directory, stamps):
+    # Question events are immutable. The tool publishes events and answers by atomic rename.
+    answers = directory / "answers"
+    try:
+        with os.scandir(answers) as entries:
+            answered = {e.name for e in entries if e.name.endswith(".json")}
+    except OSError:
+        answered = set()
+    questions = {}
+    out = directory / "out"
+    for folder in (out, out / "read"):
+        try:
+            with os.scandir(folder) as entries:
+                paths = [e.path for e in entries if e.name.endswith("-question.json")]
+        except OSError:
+            continue
+        for path in paths:
+            event = read_json(Path(path))
+            if event and f"{event['qid']}.json" not in answered:
+                questions[event["qid"]] = event
+    return questions
+
+
+def dashboard_questions(name):
+    directory = agent_dir(name)
+    out = directory / "out"
+    stamps = tuple(dashboard_stamp(path) for path in (out, out / "read", directory / "answers"))
+    return cached_dashboard_questions(directory, stamps)
+
+
 def api_agent_summary(a):
     name = a["name"]
     t = active_turn(name)
     quiet, entry = running_activity(a, t) if t else (None, None)
-    code, label = ("running", running_label(t, quiet)) if t else state_of(a)
+    queued = pending(name)
+    waiting = dashboard_questions(name)
+    code, label = ("running", running_label(t, quiet)) if t else state_of(a, dashboard=(t, queued, waiting))
     tdir = agent_dir(name) / "turns"
-    metas = sorted(tdir.glob("*.meta.json"))
+    latest = max(tdir.glob("*.meta.json"), default=None)
     task, now, node = "", "", None
     # When it last got a message or finished a turn. Commands running inside a
     # turn do not count, so a list sorted by this does not jump about.
     activity = a.get("created") or 0
-    if metas:
-        m = read_json(metas[-1]) or {}
+    if latest:
+        m = read_json(latest) or {}
         activity = max(activity, m.get("started") or 0, m.get("ended") or 0)
         msgs = m.get("messages") or []
         task = msgs[-1]["text"] if msgs else ""
@@ -6059,10 +6126,10 @@ def api_agent_summary(a):
                 limits=a.get("limits") or {}, rules_own=read_text(agent_rules_path(name)).strip(),
                 rules_group=read_text(group_rules_path(a["group"])).strip() if NAME_RE.match(a.get("group") or "") else "",
                 breaches=a.get("breaches", 0), last_breaches=a.get("last_breaches") or [],
-                queued=len(pending(name)), thread_id=a.get("thread_id"), add_dirs=a.get("add_dirs") or [],
+                queued=len(queued), thread_id=a.get("thread_id"), add_dirs=a.get("add_dirs") or [],
                 mcp=a.get("mcp") or [], model_changes=a.get("model_changes") or [],
                 open_questions=[dict(qid=q, text=ev["text"], ts=ev["ts"])
-                                for q, ev in sorted(open_questions(name).items())])
+                                for q, ev in sorted(waiting.items())])
 
 
 def quiet_refresh_at(agents):
@@ -6080,7 +6147,9 @@ def overview(hours=24):
     states, backends, groups, usage, turns, asked = {}, {}, {}, {}, [], []
     for a in ags:
         name = a["name"]
-        code = state_of(a)[0]
+        live = active_turn(name)
+        waiting = dashboard_questions(name)
+        code = state_of(a, dashboard=(live, pending(name), waiting))[0]
         states[code] = states.get(code, 0) + 1
         backends[a.get("backend", "codex")] = backends.get(a.get("backend", "codex"), 0) + 1
         if a.get("group"):
@@ -6088,9 +6157,8 @@ def overview(hours=24):
         for k, v in (a.get("usage") or {}).items():
             if isinstance(v, (int, float)):
                 usage[k] = usage.get(k, 0) + v
-        for q, ev in open_questions(name).items():
+        for q, ev in waiting.items():
             asked.append(dict(agent=name, qid=q, text=ev["text"][:600], ts=ev["ts"]))
-        live = active_turn(name)
         try:
             with os.scandir(agent_dir(name) / "turns") as it:
                 recent = sorted(e.path for e in it if e.name.endswith(".meta.json") and e.stat().st_mtime >= since)
@@ -6120,33 +6188,61 @@ def overview(hours=24):
                 token_budget=int(p.get("token_budget") or 0), max_running=int(p.get("max_running") or DEFAULT_MAX_RUNNING))
 
 
-def agent_sig(name):
-    """Changes whenever anything the dashboard shows about an agent changes."""
-    d = agent_dir(name)
-    parts = []
-    for sub in ("", "out", "out/read", "queue", "answers", "turns"):
-        try:
-            with os.scandir(d / sub if sub else d) as it:
-                for e in it:
-                    if e.is_file():
-                        s = e.stat()
-                        parts.append((sub, e.name, s.st_mtime_ns, s.st_size))
-        except OSError:
-            pass
-    a = read_json(d / "agent.json") or {"name": name, "sandbox": ""}
-    return hash((tuple(sorted(parts)), state_of(a)[0] if a.get("sandbox") else ""))
+def agent_sig(name, agent=None):
+    """Track the mutable files and the active journal, without walking finished turns."""
+    directory = agent_dir(name)
+    a = agent if agent is not None else read_json(directory / "agent.json") or {}
+    turn = active_turn(name)
+    number = turn["turn"] if turn else a.get("turns") or 0
+    paths = [
+        directory / sub for sub in ("agent.json", "turn.active", "turn.wait", "runner.lock", "memory.md",
+                                    "out", "out/read", "queue", "answers", "turns")
+    ]
+    if number:
+        paths += [directory / "turns" / f"{number:04d}{suffix}" for suffix in (".meta.json", ".events.jsonl")]
+    paths.append(agent_rules_path(name))
+    if NAME_RE.fullmatch(a.get("group") or ""):
+        paths.append(group_rules_path(a["group"]))
+    return tuple(dashboard_stamp(path) for path in paths), bool(turn), bool(runner_pid(name))
 
 
 def team_sig():
-    said = tuple(sorted(str(f) for out in (PROJECTS / PROJECT / "owner" / "out", graph_lead_out())
-                        for d in (out, out / "read") for f in d.glob("*.json")))
-    asks = []
-    for f in list(requests_dir().glob("R*.json")) + [PROJECTS / PROJECT / "policy.json"]:
+    project = PROJECTS / current_project()
+    paths = [project / name for name in ("project.json", "policy.json", "RULES.md", "requests",
+                                         "owner/out", "owner/out/read", "lead/out", "lead/out/read")]
+    # Owner decisions replace request records. Include their file metadata as well as the directory.
+    paths.extend(sorted(requests_dir().glob("R*.json")))
+    return (tuple(dashboard_stamp(path) for path in paths),
+            tuple((a["name"], agent_sig(a["name"], a)) for a in all_agents()))
+
+
+class DashboardSnapshots:
+    """Share the latest build per project and feed. The lock only protects the cache maps."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.values = {}
+        self.building = set()
+
+    def get(self, key, signature, build, refresh=None, ttl=None):
+        with self.lock:
+            previous = self.values.get(key)
+            if previous and previous[0] == signature and time.monotonic() < previous[2]:
+                return previous[1]
+            if key in self.building:
+                return previous[1] if previous else None
+            self.building.add(key)
         try:
-            asks.append((f.name, f.stat().st_mtime_ns))
-        except OSError:
-            pass
-    return hash((tuple((a["name"], agent_sig(a["name"])) for a in all_agents()), said, tuple(sorted(asks))))
+            data = build()
+            deadline = refresh(data) if refresh else time.monotonic() + ttl if ttl else float("inf")
+            with self.lock:
+                self.values[key] = (signature, data, deadline)
+                if len(self.values) > 256:
+                    del self.values[next(iter(self.values))]
+            return data
+        finally:
+            with self.lock:
+                self.building.remove(key)
 
 
 def api(path, q):
@@ -6157,9 +6253,10 @@ def api(path, q):
         for p in all_projects():
             use_project(p["id"])
             ags = all_agents()
-            out.append(dict(p, agents=len(ags),
-                            running=sum(1 for a in ags if state_of(a)[0] in ("running", "starting")),
-                            waiting=sum(len(open_questions(a["name"])) for a in ags)))
+            active = sum(1 for a in ags if active_turn(a["name"]) or
+                         (runner_pid(a["name"]) and state_of(a, dashboard=(None, (), {}))[0] == "starting"))
+            out.append(dict(p, agents=len(ags), running=active,
+                            waiting=sum(len(dashboard_questions(a["name"])) for a in ags)))
         return out
     pid = one("project")
     if not NAME_RE.match(pid) or not (PROJECTS / pid / "project.json").exists():
@@ -6210,16 +6307,26 @@ def cmd_serve(args):
     global CONTROLS
     CONTROLS = not getattr(args, "read_only", False)
     dist = TOOL_DIR / "ui" / "dist"
-    lock = threading.RLock()        # the API switches the current project per call
+    lock = threading.Lock()         # Serialize owner actions and their captured output.
+    snapshots = DashboardSnapshots()
     stop = HOME / f"server-{os.getpid()}.stop"
     reason = "serve loop ended"
 
-    def locked_api(path, q):
-        with lock:
-            try:
-                return api(path, q)
-            except SystemExit:
-                return None
+    def project_snapshot(kind, pid, build):
+        if not NAME_RE.fullmatch(pid) or not (PROJECTS / pid / "project.json").is_file():
+            return None
+        use_project(pid)
+        if kind == "state":
+            signature = snapshots.get((pid, "team-signature", ""), None, team_sig, ttl=0.5)
+            refresh = lambda state: quiet_refresh_at(state["agents"])
+        else:
+            signature = (graphs_sig(), tuple(sorted(a["name"] for a in all_agents() if active_turn(a["name"]))))
+            refresh = None
+        if signature is None:
+            return build()
+        result = snapshots.get((pid, kind, ""), signature, build, refresh)
+        # A cold GET can build independently if a stream is already building this feed.
+        return result if result is not None else build()
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -6234,6 +6341,13 @@ def cmd_serve(args):
             diagnostic("server", "request exception", level=logging.ERROR, error=sys.exc_info()[1])
 
     class H(BaseHTTPRequestHandler):
+        def handle(self):
+            _request.project, _request.agents, _request.actor = None, None, None
+            try:
+                super().handle()
+            finally:
+                del _request.project, _request.agents, _request.actor
+
         def log_message(self, *a):
             pass
 
@@ -6259,48 +6373,55 @@ def cmd_serve(args):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             want = {w for w in (q.get("want") or [""])[0].split(",") if w in ("specs", "graphs", "overview")}
-            seen_team = seen_agent = None
-            team_refresh = agent_refresh = float("inf")
             seen, slow = {}, 0.0
             beat = time.time()
+            use_project(pid)
+
+            def snapshot(kind, signature, build, refresh=None, agent=""):
+                data = snapshots.get((pid, kind, agent), signature, build, refresh)
+                if data is None or seen.get(kind) is data:
+                    return None
+                seen[kind] = data
+                return data
+
             while True:
-                team = agent = None
-                more = {}
-                with lock:
-                    try:
-                        use_project(pid)
-                        tsig = team_sig()
-                        if tsig != seen_team or time.monotonic() >= team_refresh:
-                            seen_team, team = tsig, api("/api/state", {"project": [pid]})
-                            team_refresh = quiet_refresh_at(team["agents"])
-                        if name and NAME_RE.match(name) and (agent_dir(name) / "agent.json").exists():
-                            sig = agent_sig(name)
-                            if sig != seen_agent or time.monotonic() >= agent_refresh:
-                                seen_agent = sig
-                                agent = api("/api/agent", {"project": [pid], "name": [name], "turns": q.get("turns") or ["12"]})
-                                agent_refresh = quiet_refresh_at([agent["agent"]])
-                        if want and time.time() - slow >= 1.0:      # these walk folders: once a second is live enough
-                            slow = time.time()
-                            try:
-                                ssig, gsig = specs_sig(), graphs_sig()
-                                busy = tuple(sorted(a["name"] for a in all_agents() if active_turn(a["name"])))
-                                if "specs" in want and seen.get("specs") != (ssig, gsig, busy):
-                                    more["specs"] = specs_overview()
-                                    seen["specs"] = (ssig, gsig, busy)
-                                if "graphs" in want and seen.get("graphs") != (gsig, busy):
-                                    more["graphs"] = api("/api/graphs", {"project": [pid], "view": ["summary"]})
-                                    seen["graphs"] = (gsig, busy)
-                                if "overview" in want and seen.get("overview") != (tsig, ssig, gsig):
-                                    more["overview"] = overview()
-                                    seen["overview"] = (tsig, ssig, gsig)
-                            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                                pass             # a file changed while it was read: the next round has it
-                    except SystemExit:
-                        return
-                for kind, data in (("state", team), ("agent", agent)) + tuple(more.items()):
-                    if data is not None:
-                        self.wfile.write(f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode())
-                        beat = time.time()
+                try:
+                    more = {}
+                    tsig = snapshots.get((pid, "team-signature", ""), None, team_sig, ttl=0.5)
+                    if tsig is not None:
+                        more["state"] = snapshot("state", tsig, lambda: api("/api/state", {"project": [pid]}),
+                                                 lambda state: quiet_refresh_at(state["agents"]))
+                    if NAME_RE.fullmatch(name) and (agent_dir(name) / "agent.json").is_file():
+                        turns = (q.get("turns") or ["12"])[0]
+                        sig = agent_sig(name)
+                        more["agent"] = snapshot(
+                            "agent", (sig, turns),
+                            lambda: api("/api/agent", {"project": [pid], "name": [name], "turns": [turns]}),
+                            lambda data: quiet_refresh_at([data["agent"]]), agent=(name, turns),
+                        )
+                    if want and time.monotonic() - slow >= 1:
+                        slow = time.monotonic()
+                        ssig = specs_sig() if want & {"specs", "overview"} else None
+                        gsig = graphs_sig()
+                        busy = tuple(sorted(a["name"] for a in all_agents() if active_turn(a["name"])))
+                        if "specs" in want:
+                            more["specs"] = snapshot("specs", (ssig, gsig, busy), specs_overview)
+                        if "graphs" in want:
+                            more["graphs"] = snapshot("graphs", (gsig, busy),
+                                                      lambda: api("/api/graphs", {"project": [pid], "view": ["summary"]}))
+                        if "overview" in want and tsig is not None:
+                            more["overview"] = snapshot("overview", (tsig, ssig, gsig), overview)
+                    for kind, data in more.items():
+                        if data is not None:
+                            body = json.dumps(data)
+                            self.wfile.write(f"event: {kind}\ndata: {body}\n\n".encode())
+                            beat = time.time()
+                except SystemExit:
+                    return
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                    if isinstance(e, (BrokenPipeError, ConnectionError)):
+                        raise
+                    diagnostic("server", "snapshot read failed", level=logging.DEBUG, error=e)
                 if time.time() - beat > 15:
                     self.wfile.write(b": keep-alive\n\n")
                     beat = time.time()
@@ -6310,20 +6431,19 @@ def cmd_serve(args):
         def picture(self, q):
             """An image an agent made or was given, for the chat. Nothing else is served from disk."""
             pid, name, path = ((q.get(k) or [""])[0] for k in ("project", "agent", "path"))
-            with lock:
-                try:
-                    if not NAME_RE.match(pid) or not NAME_RE.match(name):
-                        raise SystemExit
-                    use_project(pid)
-                    a = load_agent(name)
-                    p = image_ok(a, path)
-                    if not p:                 # or one the lead attached to a message
-                        given = {str(Path(i).resolve()) for mp in (agent_dir(name) / "turns").glob("*.meta.json")
-                                 for m in (read_json(mp) or {}).get("messages") or [] for i in m.get("images") or []}
-                        cand = Path(path).resolve()
-                        p = cand if str(cand) in given and cand.is_file() and cand.suffix.lower() in IMAGE_EXT else None
-                except (SystemExit, OSError):
-                    p = None
+            try:
+                if not NAME_RE.match(pid) or not NAME_RE.match(name):
+                    raise SystemExit
+                use_project(pid)
+                a = load_agent(name)
+                p = image_ok(a, path)
+                if not p:                 # or one the lead attached to a message
+                    given = {str(Path(i).resolve()) for mp in (agent_dir(name) / "turns").glob("*.meta.json")
+                             for m in (read_json(mp) or {}).get("messages") or [] for i in m.get("images") or []}
+                    cand = Path(path).resolve()
+                    p = cand if str(cand) in given and cand.is_file() and cand.suffix.lower() in IMAGE_EXT else None
+            except (SystemExit, OSError):
+                p = None
             if not p:
                 return self.out(b"not found", "text/plain", 404)
             ctype = "image/svg+xml" if p.suffix.lower() == ".svg" else (mimetypes.guess_type(p.name)[0] or "image/png")
@@ -6357,7 +6477,6 @@ def cmd_serve(args):
             return self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
 
         def do_POST(self):
-            global ACTING
             u = urlparse(self.path)
             try:
                 size = int(self.headers.get("Content-Length") or 0)
@@ -6380,7 +6499,7 @@ def cmd_serve(args):
                     return self.out(b'{"ok":false,"text":"not JSON"}', "application/json", 400)
                 log_dashboard_action(action, req)
                 with lock:
-                    ACTING = "owner"
+                    set_actor("owner")
                     try:
                         if not NAME_RE.match(pid) or not (PROJECTS / pid / "project.json").exists():
                             raise Fail("no such project")
@@ -6394,7 +6513,7 @@ def cmd_serve(args):
                         diagnostic("server", "dashboard action exception", level=logging.ERROR, error=e)
                         text, bad = f"{type(e).__name__}: {e}", True
                     finally:
-                        ACTING = None
+                        set_actor(None)
                 text = re.sub(r"^team: ", "", text or "", flags=re.M)
                 self.out(json.dumps(dict(ok=not bad, text=text)).encode(), "application/json", 400 if bad else 200)
             except (BrokenPipeError, ConnectionError):
@@ -6410,7 +6529,17 @@ def cmd_serve(args):
                 if u.path.startswith("/api/artifact/"):
                     return self.artifact(u.path)
                 if u.path.startswith("/api/"):
-                    data = locked_api(u.path, parse_qs(u.query))
+                    try:
+                        query = parse_qs(u.query)
+                        pid = (query.get("project") or [""])[0]
+                        if u.path == "/api/state":
+                            data = project_snapshot("state", pid, lambda: api(u.path, query))
+                        elif u.path == "/api/graphs" and query.get("view") == ["summary"]:
+                            data = project_snapshot("graphs", pid, lambda: api(u.path, query))
+                        else:
+                            data = api(u.path, query)
+                    except SystemExit:
+                        data = None
                     if data is None:
                         return self.out(b'{"error":"not found"}', "application/json", 404)
                     return self.out(json.dumps(data).encode(), "application/json")
@@ -6898,12 +7027,12 @@ def main():
     if not name or (args.cmd == "mcp" and args.action == "serve"):
         return args.fn(args)
     try:
-        refusal = agent_command_refusal(args, name, PROJECT or os.environ.get("TEAM_PROJECT"))
+        refusal = agent_command_refusal(args, name, current_project() or os.environ.get("TEAM_PROJECT"))
         if refusal:
             die(f"{refusal}. Ask the lead.")
         args.fn(args)
     finally:
-        if PROJECT:
+        if current_project():
             print_agent_delivery(name, getattr(args, "delivered_answer", None))
 
 
