@@ -3918,6 +3918,21 @@ def node_brief(g, n, harness_note=""):
         lines += [f"This task was sent back by the {back[-1][1]['by']} with this note: {back[-1][1]['note']}", ""]
     if harness_note:
         lines += [harness_note, ""]
+    # Open conditions from the tasks that review this one. A task sent back for them may start a fresh thread (one
+    # per task), and `team dag show` lists a verdict's metadata only, so the findings travel in the brief (4 Dec:
+    # builder-heavy-1 Q36 got the original brief again and had to ask the lead for the gate findings).
+    if len(runs) > 1 or n.get("attempts", 0) > 1:
+        for d in (g.get("nodes") or {}).values():
+            res = d.get("result") or ""
+            if n["id"] not in (d.get("deps") or []) or d.get("status") in ("done", "skipped") \
+                    or "VERDICT: conditions" not in res:
+                continue
+            text = res[res.find("VERDICT: conditions"):]
+            cut = re.search(r"(?m)^#+\s*(Checks run|Not checked|Housekeeping)\b", text)
+            text = (text[:cut.start()] if cut else text).strip()
+            if len(text) > 4000:
+                text = text[:4000].rstrip() + "\n[cut: the rest is on that task]"
+            lines += [f"Open conditions from `{d['id']}` ({d.get('agent') or '?'}), to fix in this round:", "", text, ""]
     flag = "" if g["id"] == "main" else f" -g {g['id']}"
     outcome = ("Finish this turn with the report required by the harness."
                if g.get("accept") == "harness"

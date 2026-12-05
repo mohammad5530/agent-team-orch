@@ -236,6 +236,8 @@ chat).
   task, its fix rounds (`TASK-r2`, or a task titled "Fix the gate
   conditions on TASK") and messages that name no task keep the thread. So
   put everything a task needs in its brief, not in an earlier conversation.
+  A task briefed again carries the open conditions (`VERDICT: conditions`)
+  of the tasks that depend on it, so a fix round starts with the findings.
 - **Agents talk to each other** with `team tell NAME "..."`, which wakes
   the teammate. You see it in your inbox, but it does not wake you. Say in
   the brief who an agent may need. Each agent may send 30 such messages an hour.
