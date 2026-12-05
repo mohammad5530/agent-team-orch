@@ -1605,8 +1605,9 @@ def run_turn(name, files, msgs, answer_receipts=()):
             st["error"] = (st["error"] or read_text(base.with_suffix(".stderr.txt"))[-1500:]
                            or f"{backend} exited with code {rc}")
         # Codex cannot resume a thread whose rollout is gone (gsa, 5 Dec: "thread/resume failed: no rollout found for
-        # thread id ..."). Every later turn would fail the same way, so drop the thread: the next turn starts fresh.
-        if backend == "codex" and st["status"] == "failed" and "no rollout found" in (st["error"] or "") and a.get("thread_id"):
+        # thread id ..."; later "thread/resume failed: failed to read thread: thread-store internal error: failed to
+        # read session metadata"). Every later turn would fail the same way, so drop the thread: the next turn starts fresh.
+        if backend == "codex" and st["status"] == "failed" and "thread/resume failed" in (st["error"] or "") and a.get("thread_id"):
             cur = load_agent(name)
             if cur.get("thread_id") == a["thread_id"]:
                 cur.setdefault("past_threads", []).append(cur["thread_id"])
