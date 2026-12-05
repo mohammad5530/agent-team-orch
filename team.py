@@ -1511,6 +1511,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
     except Exception:
         dirty_before = None
     seen_marks = set()
+    reported_undefined_paths = set()
     turn_over = threading.Event()
 
     def courier():                  # teammates get this agent's messages while its turn is still running
@@ -1582,6 +1583,15 @@ def run_turn(name, files, msgs, answer_receipts=()):
                             if lim.get("on_breach") == "stop" and st["status"] == "ok":
                                 st["status"], st["error"] = "failed", f"The turn was stopped: {why}. It ran: {c[:300]}"
                                 kill_tree(proc.pid)
+                    for path in undefined_edit_paths(a, backend, ev):
+                        key = os.path.normcase(path)
+                        if key in reported_undefined_paths:
+                            continue
+                        reported_undefined_paths.add(key)
+                        breaches.append(dict(kind="path", what=path, why=UNDEFINED_PATH_BREACH))
+                        if lim.get("on_breach") == "stop" and st["status"] == "ok":
+                            st["status"], st["error"] = "failed", f"The turn was stopped: {UNDEFINED_PATH_BREACH} ({path})"
+                            kill_tree(proc.pid)
                     before = st["thread_id"]
                     scan_event(backend, ev, st)
                     if st["thread_id"] != before:
@@ -1616,7 +1626,8 @@ def run_turn(name, files, msgs, answer_receipts=()):
     changed = []
     try:                            # what the turn really changed on disk, whatever its report says
         changed = changed_files(a["cwd"], started, dirty_before)
-        breaches += turn_breaches(a, changed)
+        breaches.extend(b for b in turn_breaches(a, changed)
+                        if os.path.normcase(b["what"]) not in reported_undefined_paths)
     except Exception as e:
         print(f"scope check of {name}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         diagnostic("runner", "scope check exception", agent=name, turn=n, level=logging.ERROR, error=e)
@@ -3870,8 +3881,9 @@ def harness_ready(n, report=None):
         return None
     ready = None
     if report is None:
-        ready = (n.get("harness") or {}).get("ready")
-        report = n.get("result") or ""
+        state = n.get("harness") or {}
+        ready = state.get("ready")
+        report = "" if state.get("ready_conflict") else n.get("result") or ""
     if not ready and "READY:" in report:
         ready = harness_fields(report, HARNESS_READY)
     return ready if ready and ready["repo"] in ("core", "admin") else None
@@ -4031,6 +4043,8 @@ def recover_graph_task(g, n):
                 # Save before removing any queued brief or reporting the recovery.
                 save_graph(g)
                 log_task_attachment(g["id"], n["id"], name, meta["turn"], res)
+                if res.get("ready_conflict"):
+                    notify_ready_conflict(g["id"], n["id"], name, res["note"])
                 if res.get("blocked_build"):
                     emit(name, "dag", graph=g["id"], node=res["blocked_build"], status="blocked", text=res["reason"])
             break
@@ -4193,9 +4207,35 @@ def harness_reopen(n, note):
     node_log(n, "pending", note, by="autopilot")
 
 
-def harness_accept_build(g, n, ready):
+def harness_ready_owner(g, n, ready):
+    """Find an existing owner when the task does not identify the package or its owner."""
+    package, branch = ready["ready"], ready["branch"]
+    owners = []
+    for other in g["nodes"].values():
+        accepted = (other.get("harness") or {}).get("ready")
+        if other["id"] != n["id"] and accepted and (accepted["ready"] == package or accepted["branch"] == branch):
+            owners.append(other["id"])
+    if not owners:
+        return None
+    task_text = "\n".join(n.get(field) or "" for field in ("id", "title", "description"))
+    names = "|".join(re.escape(name) for name in (package, branch, *owners))
+    if not re.search(rf"(?<![\w])(?:{names})(?![\w])", task_text, re.IGNORECASE):
+        return owners[0]
+    return None
+
+
+def harness_accept_build(g, n, ready, res=None):
     previous = harness_ready(n)
     state = n.setdefault("harness", {})
+    # Reaccept reads the saved report, which alone cannot establish ownership.
+    if not previous or (n.get("status") == "review" and not state.get("ready")):
+        owner = harness_ready_owner(g, n, ready)
+        if owner:
+            state["ready_conflict"] = True
+            if res is not None:
+                res["ready_conflict"] = True
+            return "review", (f"READY names package {ready['ready']} on branch {ready['branch']}, which task {owner} "
+                              f"already owns. Report it on {owner} or its fix task, and send NOT READY if {n['id']} is unfinished.")
     rework = state.get("rework")
     if previous and any(ready[k] != previous[k] for k in ("ready", "repo", "branch")):
         return "review", "READY changed the package, repository or branch"
@@ -4203,6 +4243,7 @@ def harness_accept_build(g, n, ready):
         return "review", "fixing conditions requires a new READY HEAD"
     state.setdefault("round", 1)
     state["ready"] = ready
+    state.pop("ready_conflict", None)
     state.pop("rework", None)
     if previous and previous["head"] != ready["head"]:
         state["round"] += 1
@@ -4254,7 +4295,7 @@ def harness_accept(g, n, report, res):
     if harness_gate(n):
         return harness_accept_review(g, n, report, res)
     if ready := harness_ready(n, report or ""):
-        return harness_accept_build(g, n, ready)
+        return harness_accept_build(g, n, ready, res)
     if re.match(r"^archaeology(?:-|$)", n.get("agent") or "") and re.match(r"\s*FACTS:[^\S\r\n]*\S", report or ""):
         return "done", "accepted FACTS report"
     return "review", "waiting for the lead's check"
@@ -4297,6 +4338,11 @@ def record_task_result(g, nid, agent, status, report, turn, error, breaches, att
                result_chars=len(result or ""))
 
 
+def notify_ready_conflict(gid, nid, agent, note):
+    emit(agent, "dag", graph=gid, node=nid, status="review", text=note)
+    enqueue(agent, note)
+
+
 def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None, attempt=None, advance=True):
     """Record a completed graph turn, then let autopilot work on newly ready tasks."""
     res = {}
@@ -4304,7 +4350,10 @@ def dag_turn_done(gid, nid, agent, status, report, turn, error="", breaches=None
     if res:
         log_task_attachment(gid, nid, agent, turn, res)
         text = f"{res['title']}: {res['status']}" + (f". The whole graph is done ({res['total']} tasks)." if not res["left"] else "")
-        emit(agent, "dag", graph=gid, node=nid, status=res["status"], text=text)
+        if res.get("ready_conflict"):
+            notify_ready_conflict(gid, nid, agent, res["note"])
+        else:
+            emit(agent, "dag", graph=gid, node=nid, status=res["status"], text=text)
         if res.get("blocked_build"):
             emit(agent, "dag", graph=gid, node=res["blocked_build"], status="blocked", text=res["reason"])
     if advance:
@@ -4767,8 +4816,30 @@ def _limit_path(a, p):
         return Path(a["cwd"]) / p
 
 
+UNDEFINED_PATH_BREACH = "file path contains a literal 'undefined' segment"
+
+
+def undefined_path(path):
+    return any(part.casefold() == "undefined" for part in Path(path).parts)
+
+
+def undefined_edit_paths(a, backend, ev):
+    """Codex file edits can report a bad path before the end-of-turn disk check."""
+    if backend != "codex" or ev.get("type") not in ("item.started", "item.updated", "item.completed"):
+        return
+    item = ev.get("item") or {}
+    if item.get("type") != "file_change":
+        return
+    for change in item.get("changes") or []:
+        path = change.get("path")
+        if isinstance(path, str) and undefined_path(path):
+            yield str(_limit_path(a, path))
+
+
 def path_breach(a, path):
     """Why an agent must not have changed this file, or None."""
+    if undefined_path(path):
+        return UNDEFINED_PATH_BREACH
     lim = a.get("limits") or {}
     for d in lim.get("deny_paths") or []:
         if _inside(path, _limit_path(a, d)):
@@ -4980,7 +5051,7 @@ def turn_breaches(a, changed):
     own = agent_dir(a["name"])
     out = []
     for p in changed:
-        if _inside(p, own):
+        if _inside(p, own) and not undefined_path(p):
             continue
         why = path_breach(a, p)
         if why:

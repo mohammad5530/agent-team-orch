@@ -284,6 +284,7 @@ The same options work on `team spawn`. What each one does:
 | `--deny-path`, `--deny-command` | Refused by the CLI itself on Claude Code and Antigravity. Codex has no such rule: there it is checked, not prevented |
 | `--allow-path` | No CLI can enforce "only here" on its own. Give a Codex agent a narrow folder (`--cwd`, `--worktree`) when it must be prevented |
 | every path limit | **After each turn the tool compares what changed on disk** in the agent's folder with its limits, whatever its report says |
+| literal `undefined` in a write path | Always flagged as a breach. When Codex reports the edit during the turn, `--on-breach stop` stops the turn |
 | `--deny-command` | Every command of a turn is read from its stream as it starts. `--on-breach stop` ends the turn at the first one; the default reports it |
 | `--token-budget`, `--max-turns` | A turn does not start once it is used up |
 
@@ -410,6 +411,7 @@ team dag set --accept harness|manual [-g ID]
   build. Reviewers must name their gate, package and current build HEAD.
   The block may follow narration or sit in a code fence; the last complete
   block in the report counts. A missing or invalid block waits for the lead.
+  A first READY that claims another task’s package or branch waits in review unless the task names the package, branch, or owning task.
   `team dag reaccept -g GRAPH [NODE...]` (MCP `dag_reaccept`, lead only) runs the
   same acceptance again on tasks waiting in review, for example after an
   agent fixed its block or the tool's parser changed: conditions send the
@@ -443,8 +445,8 @@ team dag set --accept harness|manual [-g ID]
 ## The owner and the dashboard
 
 Agent Chat and Terminal start with the latest messages. Scroll to the top
-to load earlier messages. Use **Show all output** to fetch a truncated
-tool result.
+to load earlier messages. In Chat, expand the tool group and the individual
+call to find **Show all output** for a truncated result.
 
 `team app` opens the dashboard, starting its server in the background if
 needed (`team serve` runs it in the foreground; `--read-only` removes the

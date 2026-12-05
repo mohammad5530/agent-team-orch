@@ -96,6 +96,43 @@ class LoggingTests(unittest.TestCase):
         command = '''pwsh -Command "python -B team.py dag show; team note 'team status'"'''
         self.assertEqual(list(team.shell_team_calls(command)), [["dag", "show"], ["note", "team status"]])
 
+    def test_undefined_write_is_a_breach_in_edit_events_and_disk_changes(self):
+        name = self.agent["name"]
+        edited = "undefined/src/edit.cs"
+        shell_write = "nested/UNDEFINED/src/shell.cs"
+        ordinary = ("not-undefined/src/ok.cs", "src/undefined.txt")
+        paths = [edited, shell_write, *ordinary]
+        item = dict(id="edit", type="file_change", changes=[
+            dict(kind="add", path=f) for f in (edited, *ordinary)])
+        events = [dict(type="item.started", item=item), dict(type="item.completed", item=item),
+                  dict(type="item.completed", item=dict(type="agent_message", text="FACTS: done"))]
+        script = """
+import json, sys
+from pathlib import Path
+sys.stdin.read()
+for value in json.loads(sys.argv[1]):
+    path = Path(value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("fixture", encoding="utf-8")
+print(sys.argv[2])
+"""
+        command = [sys.executable, "-B", "-c", script, json.dumps(paths), "\n".join(map(json.dumps, events))]
+        self.graph(*(dict(id=mode, agent=name) for mode in ("flag", "stop")))
+        for mode, turn_status, task_status in (("flag", "ok", "review"), ("stop", "failed", "failed")):
+            with self.subTest(mode=mode):
+                team.save_agent(dict(team.load_agent(name), limits=dict(on_breach=mode)))
+                self.running(mode, name)
+                team.enqueue(name, "Test the guard", node=dict(graph="main", id=mode, attempt=1))
+                files, msgs, receipts = team.next_turn_messages(name)
+                with patch("team.codex_cmd", return_value=command), patch("team.kill_tree") as stop, \
+                        patch.dict(os.environ, self.env, clear=True):
+                    self.assertEqual(team.run_turn(name, files, msgs, receipts), turn_status)
+                self.assertEqual(stop.call_count, int(mode == "stop"))
+                self.assertEqual(self.node(mode)["status"], task_status)
+                breaches = team.load_agent(name)["last_breaches"]
+                self.assertCountEqual([Path(b["what"]).as_posix() for b in breaches], [edited, shell_write])
+                self.assertTrue(all(b["kind"] == "path" and b["why"] == team.UNDEFINED_PATH_BREACH for b in breaches))
+
     def test_stale_writer_recovers_and_live_writer_is_preserved(self):
         self.graph(dict(id="stale", agent="writer"), dict(id="live", agent="live"),
                    dict(id="record", agent="archaeology-1", exclusive=True))
@@ -269,6 +306,64 @@ class LoggingTests(unittest.TestCase):
         self.assertIn(f"accepted READY at {head}", log)
         self.assertIn(f"fidelity verdict approve at {head}", log)
         self.assertIn(f"quality verdict approve at {head}", log)
+
+    def report_ready(self, task, package, branch, turn=1):
+        name = self.agent["name"]
+        head, base = "1" * 40, "2" * 40
+        report = (f"READY: {package}\nREPO: core\nBRANCH: {branch}\nHEAD: {head}\nBASE: {base}\n"
+                  "HANDOFF: work/handoffs/fixture.md\nCHECKS: passed")
+        self.running(task, name)
+        team.dag_turn_done("main", task, name, "ok", report, turn, advance=False)
+
+    def test_harness_refuses_another_tasks_package_or_branch(self):
+        name = self.agent["name"]
+        self.graph(*[dict(id=task, agent=name) for task in ("insurer", "records", "package-only", "branch-only")])
+        self.report_ready("insurer", "insurance-package", "wp/insurance-branch")
+        for task, package, branch in (
+                ("records", "insurance-package", "wp/insurance-branch"),
+                ("package-only", "insurance-package", "wp/new-branch"),
+                ("branch-only", "new-package", "wp/insurance-branch")):
+            with self.subTest(task=task):
+                self.report_ready(task, package, branch)
+                node = self.node(task)
+                self.assertEqual(node["status"], "review")
+                self.assertNotIn("ready", node["harness"])
+                self.assertIsNone(team.harness_ready(node))
+                note = node["history"][-1]["note"]
+                self.assertIn(f"READY names package {package} on branch {branch}, which task insurer already owns", note)
+                self.assertIn("NOT READY", note)
+                self.assertEqual(team.read_json(team.pending(name)[-1])["text"], note)
+                self.assertTrue(any(event["text"] == note for _, event in team.unread_events()))
+                self.assertIn("still review", self.cli("dag", "reaccept", task))
+        self.report_ready("records", "record-package", "wp/record-branch", turn=2)
+        corrected = self.node("records")
+        self.assertEqual(corrected["status"], "done")
+        self.assertEqual(team.harness_ready(corrected)["ready"], "record-package")
+        self.assertNotIn("ready_conflict", corrected["harness"])
+
+    def test_harness_accepts_fix_task_that_names_the_package(self):
+        name = self.agent["name"]
+        self.graph(dict(id="insurer", agent=name),
+                   dict(id="fix-round", agent=name, description="Fix gate conditions for INSURANCE-PACKAGE."))
+        self.report_ready("insurer", "insurance-package", "wp/insurance-branch")
+        self.report_ready("fix-round", "insurance-package", "wp/insurance-branch")
+        self.assertEqual(self.node("fix-round")["status"], "done")
+        self.assertEqual(self.node("fix-round")["harness"]["ready"]["ready"], "insurance-package")
+        self.assertEqual(team.pending(name), [])
+
+    def test_harness_accepts_new_package_and_keeps_its_ready_on_later_conflict(self):
+        name = self.agent["name"]
+        self.graph(dict(id="insurer", agent=name), dict(id="records", agent=name))
+        self.report_ready("insurer", "insurance-package", "wp/insurance-branch")
+        self.report_ready("records", "record-package", "wp/record-branch")
+        self.assertEqual(self.node("records")["status"], "done")
+        accepted = self.node("records")["harness"]["ready"]
+        self.assertEqual(accepted["ready"], "record-package")
+        self.report_ready("records", "insurance-package", "wp/insurance-branch", turn=2)
+        node = self.node("records")
+        self.assertEqual(node["status"], "review")
+        self.assertEqual(node["history"][-1]["note"], "READY changed the package, repository or branch")
+        self.assertEqual(node["harness"]["ready"], accepted)
 
     def test_harness_accepts_fenced_ready_and_verdict(self):
         builder, reviewer = "builder-heavy-1", "review-1"

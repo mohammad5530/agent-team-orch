@@ -5,11 +5,11 @@ import { CodeBlock } from "@/components/ui/knowns/code-block/code-block";
 import { Dialog } from "@/components/ui/knowns/dialog";
 import { SegmentedControl } from "@/components/ui/knowns/segmented-control";
 import { ThinkingState } from "@/components/ui/knowns/thinking-state/thinking-state";
-import { ToolCallGroup } from "@/components/ui/knowns/tool-call-card/tool-call-card";
 import { modelIcon } from "@/lib/knowns/icons/model-icons";
 import type { Actor, Span } from "@/lib/knowns/types";
 import { cn } from "@/lib/knowns/utils";
 import { ChatHistoryStart, FullChatItem, useChatScroll, type useChatHistory } from "./chat-history";
+import { ChatToolGroup } from "./ChatToolGroup";
 import { artifactUrl, clock, fileUrl, prettyCommand, span, usageText, type AgentSummary, type Backend, type Entry, type Turn, type TurnMessage } from "./api";
 import { AnswerBox } from "./Controls";
 import type { TeamScope } from "./kit";
@@ -394,16 +394,16 @@ function Work({ entries, agent, since, scope }: { entries: Entry[]; agent: Agent
   const thinking = entries.filter((e) => e.kind === "thinking");
   const reasoning = thinking.map((e) => e.text).join("\n\n");
   const live = thinking.some((e) => e.streaming);
-  const spans = entries.map((e, i) => toSpan(e, i, agent.name)).filter((s): s is Span => s !== null);
+  const calls = entries.flatMap((entry, i) => {
+    const span = toSpan(entry, i, agent.name);
+    return span ? [{ span, entry }] : [];
+  });
   const todo = [...entries].reverse().find((e) => e.kind === "todo");
   const pics = entries.flatMap((e) => e.images ?? []);
   const actors = useMemo<Actor[]>(() => {
     const extra = entries.filter((e) => e.kind === "tool").map((e) => ({ id: `tool:${e.name}`, type: "tool" as const, label: e.name ?? "tool" }));
     return [{ id: agent.name, type: "agent", label: agent.name, model: agent.model || undefined }, ...TOOL_ACTORS, ...extra];
   }, [entries, agent.name, agent.model]);
-  const busy = spans.some((s) => !s.outcome);
-  // Open while something runs, so its timer is in view; folded to one line once it is all done.
-  const [open, setOpen] = useState<boolean | null>(null);
   return (
     <div className="flex min-w-0 flex-col gap-2">
       {reasoning &&
@@ -412,12 +412,9 @@ function Work({ entries, agent, since, scope }: { entries: Entry[]; agent: Agent
         ) : (
           <ThinkingState variant="compact" status="done" steps={[]} reasoning={reasoning} reasoningLines={6} elapsed={Math.max(1, Math.round(thinking[0].ts - since))} defaultOpen={false} />
         ))}
-      {spans.length > 0 && <ToolCallGroup spans={spans} actors={actors} open={open ?? busy} onOpenChange={setOpen} maxHeight={260} />}
-      {entries.filter((entry) => entry.output_truncated || entry.truncated).map((entry) => (
-        <div key={entry.cursor}>
-          <span className="mr-2 text-xs text-muted-foreground">{oneLine(entry.command ?? entry.name ?? "")}</span>
-          <FullChatItem project={scope.project} agent={agent.name} item={entry} />
-        </div>
+      {calls.length > 0 && <ChatToolGroup calls={calls} actors={actors} project={scope.project} agent={agent.name} />}
+      {thinking.filter((entry) => entry.truncated).map((entry) => (
+        <FullChatItem key={entry.cursor} project={scope.project} agent={agent.name} item={entry} />
       ))}
       {todo && (
         <ul className="m-0 flex list-none flex-col gap-1.5 rounded-xl border border-border px-4 py-3 text-[13px]">
