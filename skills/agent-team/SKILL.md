@@ -394,8 +394,10 @@ team dag set --accept harness|manual [-g ID]
   the task appears once in the lead's inbox. Close it with
   `team dag set NODE --status done --result "..."`.
 - Add `--exclusive` on `team dag add` or set `exclusive: true` through MCP
-  or graph JSON. Autopilot lets running graph tasks finish before briefing
-  the exclusive task and waits for it to finish before briefing more tasks.
+  or graph JSON. A ready exclusive task takes priority once its assigned
+  agent is free, switched on, and clear of any turn-slot wait. Autopilot
+  lets running writers finish and holds new writers until the exclusive
+  task finishes. Read-only tasks can run alongside it.
 - **A finished turn moves the task on**: to `review`, where you check it
   and `team dag done NODE` it, which starts what it unblocks; or
   `team dag retry NODE --note "what is wrong"`, which briefs its agent

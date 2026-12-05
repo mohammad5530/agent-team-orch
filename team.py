@@ -4103,6 +4103,23 @@ def reserve_graph_tasks(gid, only):
                             deferred[task] = "agent missing"
                 elif selected:
                     deferred[task] = "agent missing"
+        busy = {n.get("agent") for n in running}
+        available = []
+        for g, n in ready:
+            if n.get("exclusive"):
+                who = n["agent"]
+                if who in busy or agents.get(who, {}).get("off"):
+                    deferred[f"{g['id']}/{n['id']}"] = "agent busy"
+                    continue
+                if who in agents:
+                    folder = agent_dir(who)
+                    held = (read_json(folder / "turn.wait") or {}, read_json(folder / "turn.slot") or {})
+                    if active_turn(who) or any(pid_alive(record.get("runner")) for record in held):
+                        deferred[f"{g['id']}/{n['id']}"] = "agent busy"
+                        continue
+            available.append((g, n))
+        ready = available
+
         # An exclusive task (a recording window, a Linux lane) runs alone among agents that write: read-only agents
         # (reviewers, researchers) build nothing, so they keep working while it waits for its turn and while it runs.
         writes = lambda n: agents.get(n.get("agent"), {}).get("sandbox") != "read-only"
@@ -4124,7 +4141,6 @@ def reserve_graph_tasks(gid, only):
         if only:
             ready = [(g, n) for g, n in ready if g["id"] == gid and n["id"] == only]
 
-        busy = {n.get("agent") for n in running}
         todo, changed = [], {}
         for g, n in ready:
             who = n["agent"]

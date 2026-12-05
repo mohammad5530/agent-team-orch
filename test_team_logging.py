@@ -153,6 +153,52 @@ print(sys.argv[2])
         with patch("team.start_runner"):
             self.assertEqual(team.dag_advance("main"), ["record"])
 
+    def exclusive_graph(self, *other_nodes):
+        for name in ("recorder", "writer"):
+            team.save_agent(dict(self.agent, name=name, sandbox="workspace-write", group="build"))
+        self.graph(dict(id="record", agent="recorder", exclusive=True),
+                   dict(id="write", agent="writer"),
+                   dict(id="read", agent=self.agent["name"]),
+                   *other_nodes)
+        team.graph_edit("main", lambda g: g.update(autopilot=True))
+
+    def assert_exclusive_dispatch(self, expected, deferred_task, reason):
+        with patch("team.start_runner"):
+            briefed = team.dag_advance("main")
+        self.assertCountEqual(briefed, expected)
+        self.assertEqual(self.node(deferred_task)["status"], "pending")
+        log = self.cli("logs", "dag", "-n", "5")
+        self.assertIn(f'"main/{deferred_task}": "{reason}"', log)
+
+    def test_ready_exclusive_with_busy_agent_leaves_writers_running(self):
+        self.exclusive_graph(dict(id="current", agent="recorder"))
+        self.running("current", "recorder")
+        team.atomic_write(team.agent_dir("recorder") / "runner.lock", json.dumps(dict(pid=os.getpid())))
+        self.assert_exclusive_dispatch(["write", "read"], "record", "agent busy")
+        self.assertEqual(self.node("current")["status"], "running")
+
+    def test_ready_exclusive_with_free_agent_takes_priority_over_writers(self):
+        self.exclusive_graph()
+        self.assert_exclusive_dispatch(["record", "read"], "write", "exclusive task has priority")
+
+    def test_running_exclusive_still_defers_writers(self):
+        self.exclusive_graph()
+        self.running("record", "recorder")
+        team.atomic_write(team.agent_dir("recorder") / "runner.lock", json.dumps(dict(pid=os.getpid())))
+        self.assert_exclusive_dispatch(["read"], "write", "exclusive task running")
+        self.assertEqual(self.node("record")["status"], "running")
+
+    def test_ready_exclusive_with_agent_off_leaves_writers_running(self):
+        self.exclusive_graph()
+        team.save_agent(dict(team.load_agent("recorder"), off=True))
+        self.assert_exclusive_dispatch(["write", "read"], "record", "agent busy")
+
+    def test_ready_exclusive_with_agent_waiting_for_slot_leaves_writers_running(self):
+        self.exclusive_graph()
+        team.atomic_write(team.agent_dir("recorder") / "turn.wait",
+                          json.dumps(dict(runner=os.getpid(), reason="group cap")))
+        self.assert_exclusive_dispatch(["write", "read"], "record", "agent busy")
+
     def test_completed_turn_survives_lost_attachment(self):
         self.graph(dict(id="reading", agent=self.agent["name"]))
         self.running("reading")
