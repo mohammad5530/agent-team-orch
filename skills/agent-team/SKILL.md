@@ -55,6 +55,12 @@ keeps at most that much of each tool output and compacts the thread once it
 reaches that size (0 goes back to Codex's defaults). It applies from each
 agent's next turn.
 
+`team project set ID --agent-env KEY=VALUE` (repeatable; `KEY=` removes it)
+sets a variable for every agent's turns. Use it to keep tool output small
+without relying on each agent: `RIPGREP_CONFIG_PATH` pointing at a ripgrep
+config with `--max-columns=400 --max-columns-preview` (every match is still
+listed), `NO_COLOR=1` (no colour codes in captured output), `DOTNET_NOLOGO=1`.
+
 ## Choose how to run the work
 
 | The request | Do this |

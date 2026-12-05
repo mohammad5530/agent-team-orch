@@ -11,7 +11,7 @@ Projects
   team project list
   team project rules [ID]                           path of the project's rules file for agents
   team project set [ID] [--autopilot-creates-agents on|off] [--group-cap NAME=N]...
-                   [--codex-tool-output-tokens N] [--codex-compact-tokens N]
+                   [--codex-tool-output-tokens N] [--codex-compact-tokens N] [--agent-env KEY=VALUE]...
   Pick the project with -p ID, the TEAM_PROJECT variable, or by standing inside its root.
 
 Lead commands
@@ -515,6 +515,17 @@ def cmd_project(args):
                 p["turn_timeout"] = args.turn_timeout
             if args.openspec_dir:
                 p["openspec_dir"] = args.openspec_dir
+            for entry in args.agent_env or []:
+                key, eq, value = entry.partition("=")
+                if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                    die("--agent-env takes KEY=VALUE (KEY= removes it)")
+                if key.upper() in ("PATH", "TEAM_AGENT", "TEAM_PROJECT", "AGENT_TEAM_HOME", "GIT_CONFIG_GLOBAL"):
+                    die(f"{key} is set by the tool itself")
+                env_vars = p.setdefault("agent_env", {})
+                if value:
+                    env_vars[key] = value
+                else:
+                    env_vars.pop(key, None)
             for key, value in (("codex_tool_output_tokens", args.codex_tool_output_tokens),
                                ("codex_compact_tokens", args.codex_compact_tokens)):
                 if value is not None:            # 0 goes back to Codex's own default
@@ -532,7 +543,7 @@ def cmd_project(args):
             atomic_write(path, json.dumps(p, indent=2))
         result = {k: p.get(k) for k in ("id", "default_models", "default_effort", "max_running", "allowed_backends",
                                        "token_budget", "turn_timeout", "openspec_dir",
-                                       "codex_tool_output_tokens", "codex_compact_tokens")}
+                                       "codex_tool_output_tokens", "codex_compact_tokens", "agent_env")}
         print(json.dumps(dict(result, **scheduling_options(p)), indent=2))
 
 
@@ -1450,6 +1461,10 @@ def run_turn(name, files, msgs, answer_receipts=()):
                PATH=str(TOOL_DIR) + os.pathsep + os.environ.get("PATH", ""))
     for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
+    # Variables the project sets for every agent (`team project set --agent-env KEY=VALUE`), e.g. a ripgrep config
+    # that caps long lines, so what a tool prints stays small without relying on each agent to ask for less.
+    for k, v in (project_info().get("agent_env") or {}).items():
+        env[str(k)] = str(v)
     # A sandbox may run commands as another OS user; git then refuses the
     # repository ("dubious ownership") unless these folders are marked safe.
     # Git honours safe.directory only from a global or system config (not from
@@ -6573,6 +6588,8 @@ def cli_parser():
     s.add_argument("--openspec-dir", help="set: the OpenSpec folder, relative to the project root (default: openspec)")
     s.add_argument("--codex-tool-output-tokens", type=int,
                    help="set: keep at most this many tokens of each tool output in a Codex agent's thread (0: Codex's default)")
+    s.add_argument("--agent-env", action="append", metavar="KEY=VALUE",
+                   help="set: an environment variable for every agent's turns (repeatable; KEY= removes it)")
     s.add_argument("--codex-compact-tokens", type=int,
                    help="set: compact a Codex agent's thread once it holds this many tokens (0: Codex's default)")
     s.add_argument("--backends", help="set: which backends may be used, e.g. codex or codex,claude")
