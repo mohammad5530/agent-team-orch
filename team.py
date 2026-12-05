@@ -4883,7 +4883,8 @@ def command_breach(a, command):
             continue
         want = " ".join(d.split()).lower()
         if want and re.search(r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])", c):
-            return f"it must not run `{d}`"
+            if denied_outside_search(command, want):
+                return f"it must not run `{d}`"
     if re.search(r"\bteam\b", command, re.I):
         import contextlib
         import io
@@ -4898,6 +4899,33 @@ def command_breach(a, command):
             if refusal:
                 return refusal + ". Ask the lead."
     return None
+
+
+SEARCH_PROGRAMS = ("rg", "grep", "egrep", "fgrep", "findstr", "select-string", "sls", "ag")
+
+
+def denied_outside_search(command, want):
+    """True when a denied command shows up anywhere except as a search pattern.
+
+    A reviewer checking that code never calls sqlcmd ran `rg -n "http|...|sqlcmd"` and the turn was stopped
+    (gsa, 5 Dec). Text inside the arguments of a plain text search is a pattern, not a command, so those segments
+    are left out; shell wrappers (pwsh -Command, bash -c) are skipped because their scripts are checked segment by
+    segment. Everything else keeps the whole-word check, so `sqlcmd ...`, `& sqlcmd`, `iex "sqlcmd ..."` and
+    `python -c "...sqlcmd..."` are still refused. A search with --pre (rg runs that program) is not a plain search.
+    """
+    pattern = r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])"
+    for words in shell_command_words(command):
+        exe = shell_program(words[0]).removesuffix(".exe")
+        low = [shell_value(w).lower() for w in words]
+        if exe in ("pwsh", "powershell", "cmd", "sh", "bash", "zsh") and any(
+                w in ("-c", "-lc", "-command", "/c", "/k") for w in low[1:]):
+            continue
+        if (exe in SEARCH_PROGRAMS or (exe == "git" and "grep" in low[1:3])) and not any(
+                w == "--pre" or w.startswith("--pre=") for w in low):
+            continue
+        if re.search(pattern, " ".join(" ".join(words).split()).lower()):
+            return True
+    return False
 
 
 SHELL_WORD_RE = re.compile(r'''"(?:\\["\\]|[^"])*"|'(?:''|[^'])*'|[^\s;|&(){}"']+|[;\n|&(){}]+''')

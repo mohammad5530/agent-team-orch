@@ -92,6 +92,19 @@ class LoggingTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn("it must not run", team.command_breach(agent, command))
 
+    def test_a_denied_word_in_a_search_pattern_is_not_a_command(self):
+        # gsa 5 Dec: a reviewer grepping for sqlcmd was stopped as if it had run it.
+        agent = {"name": "x", "limits": {"deny_commands": ["sqlcmd", "Invoke-Sqlcmd"]}}
+        for command in ('''pwsh -Command 'rg -n "http|Invoke-WebRequest|sqlcmd" src' ''',
+                        'Get-Content a.cs | Select-String -Pattern "sqlcmd"', "git grep -n Invoke-Sqlcmd"):
+            with self.subTest(command=command):
+                self.assertIsNone(team.command_breach(agent, command))
+        for command in ("sqlcmd -S x", "pwsh -Command 'rg -n sqlcmd; sqlcmd -S x'", 'iex "sqlcmd -S x"',
+                        '''python -c "import subprocess; subprocess.run(['sqlcmd'])"''', "rg --pre sqlcmd foo",
+                        "rg foo | Invoke-Sqlcmd -Query x"):
+            with self.subTest(command=command):
+                self.assertIn("it must not run", team.command_breach(agent, command))
+
     def test_team_calls_still_parse_through_shell_wrappers(self):
         command = '''pwsh -Command "python -B team.py dag show; team note 'team status'"'''
         self.assertEqual(list(team.shell_team_calls(command)), [["dag", "show"], ["note", "team status"]])
