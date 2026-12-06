@@ -3858,9 +3858,13 @@ def harness_fields(report, keys):
         # Blank lines and a BRANCH line the key list does not name may sit between the fields.
         block = [line for line in lines[start:start + 3 * len(keys)]
                  if line and not (line.partition(":")[0] == "BRANCH" and "BRANCH" not in keys)]
-        for key, line in zip(keys, block):
+        for pos, (key, line) in enumerate(zip(keys, block)):
             label, _, value = line.partition(":")
             label = {"TESTS": "CHECKS", "TEST": "CHECKS"}.get(label.strip(), label.strip())
+            if (label == key and not value.strip() and pos == len(keys) - 1 and pos + 1 < len(block)
+                    and not block[pos + 1].lstrip().startswith(("#", "*"))):
+                # The last field's value may start on the next line ("CHECKS:" then the check lines).
+                value = block[pos + 1]
             if label != key or not value.strip():
                 break
             fields[key.lower()] = value.strip().strip("`").strip()
@@ -4316,6 +4320,19 @@ def harness_expand_shas(n, report):
         return report
     a = read_json(agent_dir(n["agent"]) / "agent.json") or {}
     roots = [r for r in [a.get("cwd"), *(a.get("add_dirs") or [])] if r and Path(r).is_dir()]
+    # Agents that run outside the team (desktop sessions) have no clone here: try the project root and the
+    # sibling folder the report's REPO line names (REPO: Gsa.Admin.Next -> <projects>/Gsa.Admin.Next).
+    try:
+        root = Path(project_info()["root"])
+        roots.append(str(root))
+        repo = re.search(r"^\W*REPO:\W*(\S+)", report, re.M)
+        if repo:
+            name = re.split(r"[\\/]", repo.group(1).strip("`").rstrip("\\/"))[-1]
+            sibling = root.parent / name
+            if name and sibling.is_dir() and sibling != root:
+                roots.append(str(sibling))
+    except Exception:
+        pass
 
     def expand(m):
         short = m.group(2)

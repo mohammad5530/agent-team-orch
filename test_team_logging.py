@@ -442,6 +442,17 @@ print(sys.argv[2])
                 self.assertEqual(self.node(task)["result"], fenced)
         self.assertEqual(self.node("build")["harness"]["verdicts"]["fidelity"]["head"], head)
 
+    def test_harness_reads_checks_value_on_the_next_line(self):
+        head, base = "1" * 40, "2" * 40
+        report = (f"READY: WP-fixture-001  \nREPO: Gsa.Core  \nBRANCH: wp/fixture  \nHEAD: {head}  \n"
+                  f"BASE: {base}  \nHANDOFF: work/handoffs/WP-fixture-001.md  \nCHECKS:  \n"
+                  "`ready-check: 0 problem(s)`  \n`all: 0 error(s)`\n\n### Done\n")
+        fields = team.harness_fields(report, ["READY", "REPO", "HEAD", "BASE", "HANDOFF", "CHECKS"])
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["checks"], "ready-check: 0 problem(s)")
+        self.assertIsNone(team.harness_fields(report.replace("`ready-check: 0 problem(s)`  \n`all: 0 error(s)`", ""),
+                                              ["READY", "REPO", "HEAD", "BASE", "HANDOFF", "CHECKS"]))
+
     def test_full_harness_verdict_is_stored_and_delivered(self):
         builder, reviewer = "agy-docs-1", "review-1"
         team.save_agent(dict(self.agent, name=builder))
