@@ -1304,6 +1304,20 @@ def scan_event(backend, ev, st):
 # ------------------------------------------------------------------ runner
 
 def reserve_turn(name, slot, held=None):
+    """reserve_turn_locked, but a busy turn-slots lock means "no slot yet": the runner waits and asks again instead
+    of dying (6 Dec: with ~35 agents polling, runners hit the 10 s lock deadline, crashed, and their agents stayed
+    pending with a queued brief and no runner)."""
+    if held is None:
+        held = {}
+    try:
+        return reserve_turn_locked(name, slot, held)
+    except TimeoutError:
+        held.setdefault("since", time.time())
+        held.update(reason="turn slot")
+        return False
+
+
+def reserve_turn_locked(name, slot, held=None):
     """Serialize admission, including runners that have not launched their backend yet.
 
     First come, first served: a free slot goes to the runners that have waited longest (their turn.wait `since`).

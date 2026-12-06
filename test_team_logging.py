@@ -442,6 +442,13 @@ print(sys.argv[2])
                 self.assertEqual(self.node(task)["result"], fenced)
         self.assertEqual(self.node("build")["harness"]["verdicts"]["fidelity"]["head"], head)
 
+    def test_a_busy_turn_slot_lock_means_wait_not_crash(self):
+        held = {}
+        with patch.object(team, "reserve_turn_locked", side_effect=TimeoutError("could not lock turn-slots.lock")):
+            self.assertFalse(team.reserve_turn("archaeology-6", None, held))
+        self.assertEqual(held["reason"], "turn slot")
+        self.assertIn("since", held)
+
     def test_harness_reads_checks_value_on_the_next_line(self):
         head, base = "1" * 40, "2" * 40
         report = (f"READY: WP-fixture-001  \nREPO: Gsa.Core  \nBRANCH: wp/fixture  \nHEAD: {head}  \n"
