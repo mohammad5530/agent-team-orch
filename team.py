@@ -4312,10 +4312,11 @@ def harness_accept_build(g, n, ready, res=None):
 def harness_same_package(build, ready, package):
     """A verdict at the build's exact HEAD names the package by its READY name, its branch, the build task
     or the WP id in the handoff; any of these identifies the same package."""
-    want = (package or "").strip().strip("`").lower()
-    names = {ready["ready"], ready["branch"], ready["branch"].removeprefix("wp/"), build["id"],
-             Path(ready.get("handoff") or "").stem}
-    return want in {x.strip("`").lower() for x in names if x}
+    def bare(name):
+        name = (name or "").strip().strip("`").lower()
+        return name[3:] if name.startswith(("wp/", "wp-")) else name
+    names = {ready["ready"], ready["branch"], build["id"], Path(ready.get("handoff") or "").stem}
+    return bare(package) in {bare(x) for x in names if x}
 
 
 def harness_accept_review(g, n, report, res):
