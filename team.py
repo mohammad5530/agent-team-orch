@@ -3855,8 +3855,12 @@ def harness_fields(report, keys):
     lines = harness_lines(report)
     for start in reversed([i for i, line in enumerate(lines) if line.startswith(keys[0] + ":")]):
         fields = {}
-        for key, line in zip(keys, lines[start:start + len(keys)]):
+        # Blank lines and a BRANCH line the key list does not name may sit between the fields.
+        block = [line for line in lines[start:start + 3 * len(keys)]
+                 if line and not (line.partition(":")[0] == "BRANCH" and "BRANCH" not in keys)]
+        for key, line in zip(keys, block):
             label, _, value = line.partition(":")
+            label = {"TESTS": "CHECKS", "TEST": "CHECKS"}.get(label.strip(), label.strip())
             if label != key or not value.strip():
                 break
             fields[key.lower()] = value.strip().strip("`").strip()
@@ -3875,13 +3879,25 @@ def harness_gate(n):
     return None
 
 
-def harness_target(g, n):
+def harness_target(g, n, report=None):
     deps = [g["nodes"][i] for i in n.get("deps") or [] if i in g["nodes"]]
     candidates = [dep for dep in deps if dep.get("agent") and dep["agent"] not in RESERVED]
     builds = [dep for dep in candidates if harness_ready(dep)]
     if not builds:
         # A sole assigned dependency is still the target before its READY is available.
         builds = candidates
+    if len(builds) > 1:
+        # Fix rounds wired as separate tasks: other gates are never the target; the round whose READY is
+        # the verdict's HEAD is; otherwise, when every round shares one branch, the latest round is.
+        builds = [b for b in builds if not harness_gate(b)] or builds
+        verdict = harness_fields(n.get("result") if report is None else report, HARNESS_VERDICT)
+        if verdict:
+            same = [b for b in builds if (harness_ready(b) or {}).get("head") == verdict["head"]]
+            if len(same) == 1:
+                return same[0]
+        readies = [harness_ready(b) for b in builds]
+        if all(readies) and len({r["branch"] for r in readies}) == 1:
+            return max(builds, key=lambda b: b.get("ended") or 0)
     return builds[0] if len(builds) == 1 else None
 
 
@@ -3895,7 +3911,19 @@ def harness_ready(n, report=None):
         report = "" if state.get("ready_conflict") else n.get("result") or ""
     if not ready and "READY:" in report:
         ready = harness_fields(report, HARNESS_READY)
+        if ready:
+            ready["repo"] = harness_repo(ready["repo"])
     return ready if ready and ready["repo"] in ("core", "admin") else None
+
+
+def harness_repo(repo):
+    r"""Agents name the repository many ways (core, Gsa.Core, C:\Projects\Gsa.Core)."""
+    name = re.split(r"[\\/]", (repo or "").strip().strip("`").rstrip("\\/"))[-1].lower()
+    if name in ("core", "gsa.core") or name.startswith("gsa.core"):
+        return "core"
+    if name in ("admin", "gsa.admin.next") or name.startswith("gsa.admin"):
+        return "admin"
+    return repo
 
 
 def harness_review_nodes(g, build):
@@ -4262,6 +4290,9 @@ def harness_accept_build(g, n, ready, res=None):
             return "review", (f"READY names package {ready['ready']} on branch {ready['branch']}, which task {owner} "
                               f"already owns. Report it on {owner} or its fix task, and send NOT READY if {n['id']} is unfinished.")
     rework = state.get("rework")
+    if previous and ready["ready"] != previous["ready"] and all(ready[k] == previous[k] for k in ("repo", "branch")):
+        # The same branch in the same repository is the same package, whatever name the agent gives it.
+        ready["ready"] = previous["ready"]
     if previous and any(ready[k] != previous[k] for k in ("ready", "repo", "branch")):
         return "review", "READY changed the package, repository or branch"
     if rework and ready["head"] == rework["head"]:
@@ -4278,10 +4309,21 @@ def harness_accept_build(g, n, ready, res=None):
     return "done", f"accepted READY at {ready['head']} (round {state['round']})"
 
 
+def harness_same_package(build, ready, package):
+    """A verdict at the build's exact HEAD names the package by its READY name, its branch, the build task
+    or the WP id in the handoff; any of these identifies the same package."""
+    want = (package or "").strip().strip("`").lower()
+    names = {ready["ready"], ready["branch"], ready["branch"].removeprefix("wp/"), build["id"],
+             Path(ready.get("handoff") or "").stem}
+    return want in {x.strip("`").lower() for x in names if x}
+
+
 def harness_accept_review(g, n, report, res):
-    build = harness_target(g, n)
+    build = harness_target(g, n, report)
     verdict = harness_verdict(n, report)
     ready = harness_ready(build) if build else None
+    if verdict and ready and verdict["head"] == ready["head"] and harness_same_package(build, ready, verdict["package"]):
+        verdict["package"] = ready["ready"]
     if not verdict or not ready or verdict["head"] != ready["head"] or verdict["package"] != ready["ready"]:
         return "review", "expected a VERDICT for this gate, package and current build HEAD"
     state = build.setdefault("harness", {})
