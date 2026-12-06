@@ -4309,6 +4309,29 @@ def harness_accept_build(g, n, ready, res=None):
     return "done", f"accepted READY at {ready['head']} (round {state['round']})"
 
 
+def harness_expand_shas(n, report):
+    """Agents often send a short HEAD or BASE (8 or 12 characters). Expand one that names exactly one commit in the
+    agent's own clone; a garbled SHA does not resolve and stays as it is, so the report still waits for the lead."""
+    if not report or not n.get("agent") or not re.search(r"^\W*(?:HEAD|BASE):", report, re.M):
+        return report
+    a = read_json(agent_dir(n["agent"]) / "agent.json") or {}
+    roots = [r for r in [a.get("cwd"), *(a.get("add_dirs") or [])] if r and Path(r).is_dir()]
+
+    def expand(m):
+        short = m.group(2)
+        for root in roots:
+            try:
+                out = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "-q", short + "^{commit}"],
+                                     capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            full = out.stdout.strip().lower()
+            if out.returncode == 0 and HARNESS_SHA.fullmatch(full) and full.startswith(short.lower()):
+                return m.group(1) + full
+        return m.group(0)
+    return re.sub(r"^(\W*(?:HEAD|BASE):\W*)([0-9a-fA-F]{7,39})(?![0-9a-fA-F])", expand, report, flags=re.M)
+
+
 def harness_same_package(build, ready, package):
     """A verdict at the build's exact HEAD names the package by its READY name, its branch, the build task
     or the WP id in the handoff; any of these identifies the same package."""
@@ -4387,6 +4410,7 @@ def record_task_result(g, nid, agent, status, report, turn, error, breaches, att
         return
     n["ended"] = time.time()
     if status == "ok" and harness and not breaches:
+        result = harness_expand_shas(n, result)
         n["status"], note = harness_accept(g, n, result, res)
     elif status == "ok":
         n["status"] = "done" if g.get("auto_accept") and not breaches else "review"
@@ -4598,7 +4622,8 @@ def cmd_dag(args):
                 if (want and n["id"] not in want) or n.get("status") != "review":
                     continue
                 res = {}
-                status, note = harness_accept(g, n, n.get("result") or "", res)
+                n["result"] = harness_expand_shas(n, n.get("result") or "")
+                status, note = harness_accept(g, n, n["result"], res)
                 if status == "review":
                     done_.append((n["id"], "still review", note))
                     continue
