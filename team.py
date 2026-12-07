@@ -5049,7 +5049,11 @@ def denied_outside_search(command, want):
     return False
 
 
-SHELL_WORD_RE = re.compile(r'''"(?:\\["\\]|[^"])*"|'(?:''|[^'])*'|[^\s;|&(){}"']+|[;\n|&(){}]+''')
+# A double-quoted word is read with an unrolled loop, falling back to the plain span up to the next quote, so each
+# position can match only one way. The old form let a backslash match two alternatives and backtracked exponentially
+# on long backslash runs with an escaped quote and no closing quote. Python's re holds the GIL while it backtracks, so
+# the turn watchdog never ran and archaeology-5's turn hung for hours (gsa, 6 Dec).
+SHELL_WORD_RE = re.compile(r'''"[^"\\]*(?:\\.[^"\\]*)*"|"[^"]*"|'(?:''|[^'])*'|[^\s;|&(){}"']+|[;\n|&(){}]+''')
 
 
 def shell_command_words(command, depth=0):

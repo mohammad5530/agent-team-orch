@@ -13,6 +13,9 @@ from unittest.mock import patch
 import team
 
 
+BSL = chr(92)
+
+
 class LoggingTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix=".team-test-", dir=Path.cwd())
@@ -104,6 +107,16 @@ class LoggingTests(unittest.TestCase):
                         "rg foo | Invoke-Sqlcmd -Query x"):
             with self.subTest(command=command):
                 self.assertIn("it must not run", team.command_breach(agent, command))
+
+    def test_a_quoted_search_with_long_backslash_runs_is_split_quickly(self):
+        # gsa 6 Dec: archaeology-5 ran this pwsh-wrapped rg (names changed); the old quoted-word regex backtracked for
+        # hours while holding the GIL, so the turn hung and its watchdog never fired.
+        command = '"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" -Command "rg -n -i --glob \'*.cs\' \\"add.?in|table|prog|interface|repository|commissio2\\" C:\\\\Projects\\\\_legacy\\\\APIXX\\\\src\\\\APIXX\\\\Domain\\\\Record.cs C:\\\\Projects\\\\_legacy\\\\APIXX\\\\src\\\\APIXX\\\\Controllers\\\\Record*.cs C:\\\\Projects\\\\_legacy\\\\APIXX\\\\src\\\\APIXX\\\\Repositories\\\\Record*.cs C:\\\\Projects\\\\_legacy\\\\APIXX\\\\src\\\\APIXX.Domain\\\\Record*.cs C:\\\\Projects\\\\_legacy\\\\APIXX\\\\src\\\\APIXX.Domain\\\\Tables.cs"'
+        agent = {"name": "x", "limits": {"deny_commands": ["git push", "sqlcmd"]}}
+        started = time.monotonic()
+        self.assertIsNone(team.command_breach(agent, command))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(team.SHELL_WORD_RE.findall('rg "C:' + BSL + 'dir' + BSL + '" x'), ['rg', '"C:' + BSL + 'dir' + BSL + '"', 'x'])
 
     def test_team_calls_still_parse_through_shell_wrappers(self):
         command = '''pwsh -Command "python -B team.py dag show; team note 'team status'"'''
