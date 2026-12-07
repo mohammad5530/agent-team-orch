@@ -144,6 +144,29 @@ class LoggingTests(unittest.TestCase):
         with team.locked(path, wait=2):
             pass
 
+    def test_a_lock_release_survives_a_reader_and_leaves_another_holders_lock(self):
+        # gsa 6 Dec 23:18: a waiter had the lock file open to read its holder, the holder's single unlink failed
+        # quietly, and the lock stayed behind under a live pid until max_hold.
+        path = Path(self.root) / "state.json"
+        lock = path.with_name("state.json.lock")
+        real_unlink, calls = Path.unlink, []
+
+        def flaky(self_, *a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError("in use")
+            return real_unlink(self_, *a, **k)
+
+        with patch.object(Path, "unlink", flaky):
+            with team.locked(path, wait=2):
+                pass
+        self.assertFalse(lock.exists())
+        self.assertEqual(len(calls), 2)
+        with team.locked(path, wait=2):
+            lock.write_text(f"{os.getpid() + 1} {time.time()}", encoding="utf-8")
+        self.assertTrue(lock.exists())
+        lock.unlink()
+
     def test_team_calls_still_parse_through_shell_wrappers(self):
         command = '''pwsh -Command "python -B team.py dag show; team note 'team status'"'''
         self.assertEqual(list(team.shell_team_calls(command)), [["dag", "show"], ["note", "team status"]])

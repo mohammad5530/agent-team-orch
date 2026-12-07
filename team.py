@@ -247,10 +247,25 @@ class locked:
                 time.sleep(0.03)
 
     def __exit__(self, *exc):
-        try:
-            self.lock.unlink()
-        except OSError:
-            pass
+        # On Windows a file cannot be deleted while another process has it open, and waiters read the holder's id
+        # from it. A single failed unlink used to be ignored, which left the lock behind under a live pid that no
+        # waiter would break until max_hold: runners crashed on TimeoutError and turn reports went unattached (gsa,
+        # 6 Dec 23:18, builder-1). So the release retries, and only removes a lock this process still holds.
+        deadline = time.time() + 5
+        while True:
+            try:
+                holder = self.lock.read_text(encoding="utf-8").split()
+                if holder and holder[0].isdigit() and int(holder[0]) != os.getpid():
+                    return
+                self.lock.unlink()
+                return
+            except FileNotFoundError:
+                return
+            except (OSError, ValueError):
+                if time.time() > deadline:
+                    diagnostic("lock", "lock release failed", level=logging.WARNING, lock=str(self.lock))
+                    return
+                time.sleep(0.02)
 
 
 def actor():
