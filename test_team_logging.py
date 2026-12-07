@@ -694,5 +694,26 @@ print(sys.argv[2])
             proc.communicate(timeout=5)
 
 
+class HarnessTargetTests(unittest.TestCase):
+    """7 Dec: a gate reopened after a main-merge fix task was briefed with the old, already approved HEAD."""
+
+    def graph(self, gate_status):
+        def build(i, head, ended):
+            return {"id": i, "agent": "parity-3", "status": "done", "ended": ended,
+                    "harness": {"ready": {"ready": "pkg", "repo": "core", "branch": "wp/pkg", "head": head}}}
+        old, new = "a" * 40, "b" * 40
+        gate = {"id": "cr-pkg", "agent": "code-review-4", "status": gate_status, "deps": ["pkg", "fix-pkg-main"],
+                "result": f"VERDICT: approve\nGATE: quality\nPACKAGE: pkg\nHEAD: {old}\nBASE: cccccccccccccccccccccccccccccccccccccccc\n"}
+        return {"nodes": {"pkg": build("pkg", old, 1), "fix-pkg-main": build("fix-pkg-main", new, 2), "cr-pkg": gate}}, old, new
+
+    def test_a_reopened_gate_targets_the_latest_round(self):
+        g, _, new = self.graph("pending")
+        self.assertEqual(team.harness_target(g, g["nodes"]["cr-pkg"])["harness"]["ready"]["head"], new)
+
+    def test_a_done_gate_keeps_the_build_its_verdict_names(self):
+        g, old, _ = self.graph("done")
+        self.assertEqual(team.harness_target(g, g["nodes"]["cr-pkg"])["harness"]["ready"]["head"], old)
+
+
 if __name__ == "__main__":
     unittest.main()

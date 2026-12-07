@@ -3950,7 +3950,10 @@ def harness_target(g, n, report=None):
         # the verdict's HEAD is; otherwise, when every round shares one branch, the latest round is.
         builds = [b for b in builds if not harness_gate(b)] or builds
         verdict = harness_fields(n.get("result") if report is None else report, HARNESS_VERDICT)
-        if verdict:
+        # A stored verdict names the target only while the gate is done. A gate reopened for a newer round (a main
+        # merge as its own task, 7 Dec: cr-seed-mbr-add-stage was briefed with the old, approved HEAD) reviews the
+        # latest round.
+        if verdict and (report is not None or n.get("status") == "done"):
             same = [b for b in builds if (harness_ready(b) or {}).get("head") == verdict["head"]]
             if len(same) == 1:
                 return same[0]
