@@ -118,6 +118,32 @@ class LoggingTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(team.SHELL_WORD_RE.findall('rg "C:' + BSL + 'dir' + BSL + '" x'), ['rg', '"C:' + BSL + 'dir' + BSL + '"', 'x'])
 
+    def test_a_lock_held_by_a_live_process_is_never_broken_by_age(self):
+        # gsa 6 Dec: a slow graph save held the lock past 20 s, a second writer broke it, and one change was lost.
+        path = Path(self.root) / "state.json"
+        lock = path.with_name("state.json.lock")
+        old = time.time() - 120
+        lock.write_text(f"{os.getpid()} {old}", encoding="utf-8")
+        os.utime(lock, (old, old))
+        with self.assertRaises(TimeoutError):
+            with team.locked(path, wait=0.3):
+                pass
+        self.assertTrue(lock.exists())
+        dead = subprocess.Popen([sys.executable, "-c", "pass"]); dead.wait()
+        lock.write_text(f"{dead.pid} {time.time()}", encoding="utf-8")
+        with team.locked(path, wait=2):
+            self.assertEqual(lock.read_text(encoding="utf-8").split()[0], str(os.getpid()))
+        self.assertFalse(lock.exists())
+        lock.write_text("", encoding="utf-8")
+        os.utime(lock, (old, old))
+        with team.locked(path, wait=2):
+            pass
+        lock.write_text(f"{os.getpid()} {old}", encoding="utf-8")
+        ancient = time.time() - 4000
+        os.utime(lock, (ancient, ancient))
+        with team.locked(path, wait=2):
+            pass
+
     def test_team_calls_still_parse_through_shell_wrappers(self):
         command = '''pwsh -Command "python -B team.py dag show; team note 'team status'"'''
         self.assertEqual(list(team.shell_team_calls(command)), [["dag", "show"], ["note", "team status"]])

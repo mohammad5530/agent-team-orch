@@ -199,23 +199,46 @@ def write_same_newlines(path, text, atomic=False):
 class locked:
     """A short lock across processes around one read-change-write of a state file."""
 
-    def __init__(self, path, stale_after=20, retry_permission=True):
+    # A lock is broken only when the process that holds it has died. Breaking it by age alone (20 s) let a second
+    # writer in while a slow save of the 18 MB graph was still running: both saved, one change was lost, and a task
+    # vanished and was briefed to its agent again (gsa, 6 Dec: read-mbr-person-apply). A lock with no readable holder
+    # (an old-format file, or one whose holder had not written its id yet) still goes stale by age; any lock older than
+    # max_hold is broken in case the holder's id was reused by another process.
+    def __init__(self, path, stale_after=20, retry_permission=True, wait=120, max_hold=600):
         self.lock = path.with_name(path.name + ".lock")
         self.stale_after = stale_after
         self.retry_permission = retry_permission
+        self.wait = wait
+        self.max_hold = max_hold
+
+    def _abandoned(self):
+        try:
+            age = time.time() - self.lock.stat().st_mtime
+            holder = self.lock.read_text(encoding="utf-8").split()
+        except (OSError, ValueError):
+            return False
+        if age > self.max_hold:
+            return True
+        if holder and holder[0].isdigit():
+            return not pid_alive(int(holder[0]))
+        return age > self.stale_after
 
     def __enter__(self):
         self.lock.parent.mkdir(parents=True, exist_ok=True)
-        deadline = time.time() + 10
+        deadline = time.time() + self.wait
         while True:
             try:
-                os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, f"{os.getpid()} {time.time():.3f}".encode("ascii"))
+                finally:
+                    os.close(fd)
                 return self
             except (FileExistsError, PermissionError) as e:
                 if isinstance(e, PermissionError) and not self.retry_permission:
                     raise
                 try:                 # left behind by a process that died
-                    if time.time() - self.lock.stat().st_mtime > self.stale_after:
+                    if self._abandoned():
                         self.lock.unlink()
                 except OSError:
                     pass
