@@ -146,6 +146,18 @@ print(sys.argv[2])
                 self.assertCountEqual([Path(b["what"]).as_posix() for b in breaches], [edited, shell_write])
                 self.assertTrue(all(b["kind"] == "path" and b["why"] == team.UNDEFINED_PATH_BREACH for b in breaches))
 
+    def test_task_of_an_external_agent_is_not_recovered(self):
+        # 6 Dec: UI teams run as Claude desktop sessions; the graph reopened their running tasks every pass.
+        self.graph(dict(id="drawn", agent="ui-design-2"), dict(id="gone", agent="writer"))
+        info = team.project_info()
+        team.atomic_write(team.PROJECTS / team.current_project() / "project.json", json.dumps(dict(info, external_agents=["ui-*"])))
+        self.running("drawn", "ui-design-2")
+        self.running("gone", "writer")
+        team.graph_edit("main", lambda g: g.update(autopilot=True))
+        team.dag_advance("main")
+        self.assertEqual(self.node("drawn")["status"], "running")
+        self.assertEqual(self.node("gone")["status"], "pending")
+
     def test_stale_writer_recovers_and_live_writer_is_preserved(self):
         self.graph(dict(id="stale", agent="writer"), dict(id="live", agent="live"),
                    dict(id="record", agent="archaeology-1", exclusive=True))

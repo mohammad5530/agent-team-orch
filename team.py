@@ -85,6 +85,7 @@ State lives in AGENT_TEAM_HOME (default ~/.agent-team), outside every
 repository, so worktrees and branch switches do not affect it.
 """
 import argparse
+import fnmatch
 import json
 import logging
 import mimetypes
@@ -4066,11 +4067,23 @@ def notify_ready_for_lead(g, n):
         atomic_write(out / name, json.dumps(ev, indent=2))
 
 
+def is_external_agent(name):
+    """Agents run outside the team (project setting external_agents: names or fnmatch patterns such as ui-*)."""
+    try:
+        patterns = project_info().get("external_agents") or []
+    except Exception:
+        return False
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
 def recover_graph_task(g, n):
     name = n.get("agent")
     if not name or name in RESERVED or runner_pid(name) or active_turn(name):
         return
     adir = agent_dir(name)
+    if is_external_agent(name):
+        # A task held by a session the team does not run (a Claude desktop session) has no runner to lose.
+        return
     active = read_json(adir / "turn.active") or {}
     if pid_alive(active.get("pid")):
         return
