@@ -2473,12 +2473,65 @@ def agent_events(name, *, paths=None, start=None, end=None):
     return sorted(evs, key=lambda e: e["ts"])
 
 
+TOOL_PATH_RE = re.compile(r'"(?:Path|path|file_path|filePath|AbsolutePath|absolute_path|TargetFile|image_path|imagePath)"\s*:\s*"((?:[^"\\]|\\.)+)"')
+
+
+def tool_images(e):
+    """Pictures a tool call opened: an image file named in its arguments (Read, read_file, view_image ...).
+    The agent looked at them, wherever they are, so the chat shows them too."""
+    if e.get("kind") != "tool" or e.get("state") == "failed":
+        return []
+    out = []
+    for m in TOOL_PATH_RE.finditer(e.get("args") or ""):
+        try:
+            raw = json.loads(f'"{m.group(1)}"')
+        except json.JSONDecodeError:
+            continue
+        if raw.startswith("file:///"):
+            from urllib.parse import unquote
+            raw = unquote(raw[8:] if os.name == "nt" else raw[7:])
+        try:
+            q = Path(raw).resolve()
+        except OSError:
+            continue
+        if q.suffix.lower() in IMAGE_EXT and q.is_file() and str(q) not in out:
+            out.append(str(q))
+    return out
+
+
 def entry_images(e, a):
     if e["kind"] == "message":
         return find_images(e.get("text"), a)
     if e["kind"] == "edit":
         return [str(p) for p in (image_ok(a, c["path"]) for c in e.get("changes") or []) if p]
+    if e["kind"] == "tool":
+        return tool_images(e)
     return []
+
+
+_READ_IMAGES = {}                    # events file -> (mtime, size, the pictures its tool calls opened)
+
+
+def read_by_agent(a, path, turns=40):
+    """Whether one of the agent's recent turns opened this picture with a tool: then the chat may show it."""
+    try:
+        want = str(Path(path).resolve())
+    except OSError:
+        return False
+    for mp in sorted((agent_dir(a["name"]) / "turns").glob("*.meta.json"))[-turns:]:
+        ev = mp.parent / (mp.name[:-len(".meta.json")] + ".events.jsonl")
+        try:
+            st = ev.stat()
+        except OSError:
+            continue
+        hit = _READ_IMAGES.get(str(ev))
+        if not hit or hit[:2] != (st.st_mtime_ns, st.st_size):
+            backend = (read_json(mp) or {}).get("backend") or a.get("backend", "codex")
+            seen = {p for e in turn_entries(ev, backend) for p in tool_images(e)}
+            hit = _READ_IMAGES[str(ev)] = (st.st_mtime_ns, st.st_size, seen)
+        if want in hit[2]:
+            return True
+    return False
 
 
 def transcript_turn(mp, meta, a, output_mode=None):
@@ -6790,6 +6843,9 @@ def cmd_serve(args):
                              for m in (read_json(mp) or {}).get("messages") or [] for i in m.get("images") or []}
                     cand = Path(path).resolve()
                     p = cand if str(cand) in given and cand.is_file() and cand.suffix.lower() in IMAGE_EXT else None
+                if not p and read_by_agent(a, path):         # or one it opened with a tool, wherever it is
+                    cand = Path(path).resolve()
+                    p = cand if cand.is_file() and cand.suffix.lower() in IMAGE_EXT else None
             except (SystemExit, OSError):
                 p = None
             if not p:
