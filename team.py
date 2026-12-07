@@ -204,7 +204,7 @@ class locked:
     # vanished and was briefed to its agent again (gsa, 6 Dec: read-mbr-person-apply). A lock with no readable holder
     # (an old-format file, or one whose holder had not written its id yet) still goes stale by age; any lock older than
     # max_hold is broken in case the holder's id was reused by another process.
-    def __init__(self, path, stale_after=20, retry_permission=True, wait=120, max_hold=600):
+    def __init__(self, path, stale_after=20, retry_permission=True, wait=10, max_hold=600):
         self.lock = path.with_name(path.name + ".lock")
         self.stale_after = stale_after
         self.retry_permission = retry_permission
@@ -782,8 +782,8 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
 CONTEXT_CAP = 60000
 
 
-def delivery_lock(name):
-    return locked(agent_dir(name) / "delivery", retry_permission=False)
+def delivery_lock(name, wait=10):
+    return locked(agent_dir(name) / "delivery", retry_permission=False, wait=wait)
 
 
 def waiting_answers(name):
@@ -3630,7 +3630,9 @@ def graph_path(gid):
 
 
 def graph_lock():
-    return locked(PROJECTS / current_project() / "graphs" / "schedule")
+    # Graph edits queue behind each other (18 MB graph): wait longer than the default. Nothing that holds this lock may
+    # wait long for another lock (see recover_graph_task), or two processes wait on each other.
+    return locked(PROJECTS / current_project() / "graphs" / "schedule", wait=90)
 
 
 def graph_lead_out():
@@ -4146,11 +4148,17 @@ def recover_graph_task(g, n):
         harness_reopen(n, note)
         save_graph(g)
         diagnostic("dag", "stale task recovered", graph=g["id"], task=n["id"], agent=name, note=note)
-    with delivery_lock(name):
-        for path in pending(name):
-            ref = (read_json(path) or {}).get("node") or {}
-            if (ref.get("graph"), ref.get("id")) == key:
-                archive_message(path, "recovered")
+    # This runs under the graph lock: never wait long for the agent's delivery lock, whose holder may itself be
+    # waiting for the graph lock (gsa 6 Dec: a runner held the graph lock 10 min this way). The stale brief is left for
+    # the next pass instead.
+    try:
+        with delivery_lock(name, wait=2):
+            for path in pending(name):
+                ref = (read_json(path) or {}).get("node") or {}
+                if (ref.get("graph"), ref.get("id")) == key:
+                    archive_message(path, "recovered")
+    except TimeoutError:
+        diagnostic("dag", "recovered brief left for the next pass", graph=g["id"], task=n["id"], agent=name)
 
 
 def reserve_graph_tasks(gid, only):
