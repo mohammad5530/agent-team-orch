@@ -182,6 +182,18 @@ def atomic_write(path, text, newline=None):
     os.replace(tmp, path)
 
 
+def unlink_retry(path, tries=60):
+    """Delete a file that readers may hold open for a moment (Windows refuses with WinError 32). gsa 8 Dec: a runner
+    crashed deleting turn.active at the end of a finished turn, so the report was never filed on its task."""
+    for _ in range(tries):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    path.unlink(missing_ok=True)
+
+
 def write_same_newlines(path, text, atomic=False):
     """Rewrite a file in the project's repository without changing its line endings."""
     try:
@@ -1681,7 +1693,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
     refs = {f"{ref['graph']}/{ref['id']}": ref for m in msgs if (ref := m.get("node"))}
     with locked(active):
         refs.update((read_json(active) or {}).get("resumed_tasks") or {})
-        active.unlink(missing_ok=True)
+        unlink_retry(active)
     last_msg = read_text(last_path).strip() or st["last"]
     if last_msg and not last_path.exists():
         atomic_write(last_path, last_msg)
@@ -1817,19 +1829,19 @@ def run_agent(name):
                     atomic_write(adir / "turn.wait", json.dumps(dict(runner=os.getpid(), **held)))
                     diagnostic("runner", "waiting for turn", agent=name, pid=os.getpid(), **held)
                 time.sleep(5)
-            (adir / "turn.wait").unlink(missing_ok=True)
+            unlink_retry(adir / "turn.wait")
             if (adir / "stop.flag").exists():
                 return "stopped before turn"
             try:
                 status = run_turn(name, files, msgs, receipts)
             finally:
-                slot.unlink(missing_ok=True)
+                unlink_retry(slot)
             if status != "ok":
                 return f"turn {status}"
     finally:
         try:
-            (adir / "turn.wait").unlink(missing_ok=True)
-            (adir / "turn.slot").unlink(missing_ok=True)
+            unlink_retry(adir / "turn.wait")
+            unlink_retry(adir / "turn.slot")
             lock.unlink()
         except OSError:
             pass
