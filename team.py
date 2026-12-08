@@ -41,8 +41,9 @@ Lead commands
   team set NAME [--model M] [--effort E] [--sandbox MODE] [--cwd DIR] [--role R] [--network on|off]
   team memory NAME [--add TEXT]                show or add to an agent's memory file
   team rm NAME                                 archive an agent
-  team app [--stop]                            open the dashboard in the browser (starts the server
-                                               in the background if needed; builds the page once)
+  team app [--port N] [--stop]                 open the dashboard in the browser (starts the server
+                                               in the background if needed; builds the page once; if
+                                               8790 cannot be used, picks a free port from 18790 on)
   team serve [--port 8790] [--read-only]       run the dashboard server in this terminal; its controls
                                                (answer, message, move specs and tasks) reach the lead's inbox
   team artifact add PATH [--name ID] [--note T]  a design, prototype or document (file or folder) to hand
@@ -7130,11 +7131,48 @@ def _dashboard_up(port):
         return None
 
 
+DEFAULT_PORT = 8790
+
+
+def _port_bindable(port):
+    """True if a server could listen on 127.0.0.1:port now. Windows can reserve a port range (Hyper-V, Docker,
+    WinNAT: `netsh int ipv4 show excludedportrange protocol=tcp`), and binding a reserved port fails with
+    WinError 10013 even though nothing listens there."""
+    import socket
+    try:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+
+
+def _app_port(args, pidfile):
+    """The port `team app` uses. An explicit --port is used as given. Otherwise: the server `team app` already started
+    (server.json), then 8790, then the first free port from 18790 on."""
+    if args.port is not None:
+        if not _dashboard_up(args.port) and not _port_bindable(args.port):
+            die(f"port {args.port} cannot be used: another program holds it or the system reserved it; "
+                f"pass another --port, or leave --port out to pick a free one")
+        return args.port
+    info = read_json(pidfile) or {}
+    if pid_alive(info.get("pid")) and isinstance(info.get("port"), int) and _dashboard_up(info["port"]):
+        return info["port"]
+    if _dashboard_up(DEFAULT_PORT) or _port_bindable(DEFAULT_PORT):
+        return DEFAULT_PORT
+    for port in range(DEFAULT_PORT + 10000, DEFAULT_PORT + 10100):
+        if _port_bindable(port):
+            print(f"port {DEFAULT_PORT} cannot be used (another program holds it or the system reserved it); "
+                  f"using {port}", flush=True)
+            return port
+    die(f"no free port for the dashboard near {DEFAULT_PORT} or {DEFAULT_PORT + 10000}; pass --port N")
+
+
 def cmd_app(args):
     """Open the dashboard: start its server if it is not running, build the page once if needed."""
     import webbrowser
-    port = args.port
     pidfile = HOME / "server.json"
+    port = None if args.stop else _app_port(args, pidfile)
     if args.stop:
         info = read_json(pidfile) or {}
         if pid_alive(info.get("pid")):
@@ -7448,11 +7486,12 @@ def cli_parser():
     s.add_argument("--dir", help="install into this project instead of the user's skill folders")
     s.set_defaults(fn=cmd_skill, no_project=True)
     s = sub.add_parser("serve")
-    s.add_argument("--port", type=int, default=8790)
+    s.add_argument("--port", type=int, default=DEFAULT_PORT)
     s.add_argument("--read-only", action="store_true", help="a dashboard that only shows: no controls")
     s.set_defaults(fn=cmd_serve, no_project=True)
     s = sub.add_parser("app", help="open the dashboard, starting its server if needed")
-    s.add_argument("--port", type=int, default=8790)
+    s.add_argument("--port", type=int, default=None,
+                   help="default: the running dashboard's port, else 8790, else the first free port from 18790")
     s.add_argument("--stop", action="store_true", help="stop the server that `team app` started")
     s.add_argument("--read-only", action="store_true", help="start the dashboard without controls")
     s.add_argument("--no-browser", action="store_true")

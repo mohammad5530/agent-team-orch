@@ -65,7 +65,7 @@ browser. `python team.py app --stop` stops the server.
 python team.py project add demo --root /path/to/repo
 python team.py -p demo spawn builder --role "Builder" "Add a --version flag to cli.py and run the tests."
 python team.py -p demo wait                           # prints questions, notes and finished turns
-python team.py app                                    # opens http://127.0.0.1:8790
+python team.py app                                    # opens http://127.0.0.1:8790 (or a free port from 18790 if 8790 is taken)
 ```
 
 Plan bigger work as specs and a graph:

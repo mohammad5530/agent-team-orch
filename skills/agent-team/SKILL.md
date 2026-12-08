@@ -40,7 +40,7 @@ team project add my-project --root /path/to/repo --name "My Project"   # once pe
 team project rules my-project      # path of RULES.md: the standing rules every agent is given. Edit it.
 team project set my-project --default-model MODEL --default-effort medium --max-running 4
 team status                        # one screen: agents, open questions, spec board, graphs, tokens
-team app                           # opens the dashboard (http://127.0.0.1:8790)
+team app                           # opens the dashboard (http://127.0.0.1:8790, or a free port from 18790)
 ```
 
 Pick the project with `-p ID` (before the command), the `TEAM_PROJECT`
@@ -452,7 +452,9 @@ call to find **Show all output** for a truncated result.
 
 `team app` opens the dashboard, starting its server in the background if
 needed (`team serve` runs it in the foreground; `--read-only` removes the
-controls). It is live. Every page has its own address; give the owner the
+controls). It uses port 8790; when Windows has reserved that port or another
+program holds it, it picks the first free port from 18790 and prints the
+address, and later `team app` calls find the running server again. It is live. Every page has its own address; give the owner the
 links:
 
 | Page | Address | Shows |
