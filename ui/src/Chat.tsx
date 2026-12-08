@@ -44,27 +44,103 @@ export type ChatScope = TeamScope;
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 
-/** Thumbnails of the pictures a message mentions; a click opens the picture large. */
+const Arrow = ({ dir }: { dir: "left" | "right" }) => (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden className="size-4">
+    <path d={dir === "left" ? "M10 3.5L5.5 8l4.5 4.5" : "M6 3.5L10.5 8 6 12.5"} />
+  </svg>
+);
+
+/**
+ * The pictures of a message or of a run of work: a row of thumbnails, as Claude's own apps show them.
+ * A click opens a viewer that steps through the row with the arrow buttons or keys.
+ */
 function Pictures({ paths, scope, agent, align = "start" }: { paths?: string[]; scope: ChatScope; agent: string; align?: "start" | "end" }) {
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<number | null>(null);
   const [broken, setBroken] = useState<string[]>([]);
-  const shown = (paths ?? []).filter((p) => !broken.includes(p));
-  if (!shown.length) return null;
+  const shown = [...new Set(paths ?? [])].filter((p) => !broken.includes(p));
+  const count = shown.length;
+  const at = open === null ? null : Math.min(open, count - 1);
+  const cur = at === null ? null : shown[at];
+  const step = (by: number) => setOpen((i) => (i === null ? i : (i + by + count) % count));
+  useEffect(() => {
+    if (at === null || count < 2) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        step(e.key === "ArrowLeft" ? -1 : 1);
+      }
+    };
+    addEventListener("keydown", key);
+    return () => removeEventListener("keydown", key);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [at, count]);
+  if (!count) return null;
   return (
     <>
-      <div className={cn("flex flex-wrap gap-2", align === "end" && "justify-end")}>
-        {shown.map((p) => (
-          <button key={p} type="button" onClick={() => setOpen(p)} title={p} className="group cursor-zoom-in overflow-hidden rounded-xl border border-border bg-muted/40 transition-shadow hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground">
-            <img src={fileUrl(scope.project, agent, p)} alt={baseName(p)} loading="lazy" onError={() => setBroken((b) => [...b, p])} className="block h-36 max-w-72 object-cover" />
-            <span className="block max-w-72 truncate border-t border-border bg-card px-2.5 py-1 text-left font-mono text-[11px] text-muted-foreground">{baseName(p)}</span>
-          </button>
+      <ul aria-label={`${count} picture${count === 1 ? "" : "s"}`} className={cn("m-0 flex list-none flex-wrap gap-2 p-0", align === "end" && "justify-end")}>
+        {shown.map((p, i) => (
+          <li key={p}>
+            <button
+              type="button"
+              onClick={() => setOpen(i)}
+              title={`${baseName(p)}\n${p}`}
+              aria-label={`Open ${baseName(p)}`}
+              className={cn(
+                "group relative block cursor-zoom-in overflow-hidden rounded-xl border border-border bg-muted/40 transition-[box-shadow,border-color] hover:border-foreground/25 hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground",
+                count === 1 ? "h-40 max-w-80" : "size-24",
+              )}
+            >
+              <img src={fileUrl(scope.project, agent, p)} alt={baseName(p)} loading="lazy" decoding="async" onError={() => setBroken((b) => [...b, p])} className={cn("block", count === 1 ? "h-full w-auto max-w-80 object-contain" : "size-full object-cover")} />
+              <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/70 to-transparent px-2 pb-1 pt-4 text-left font-mono text-[10.5px] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
+                {baseName(p)}
+              </span>
+            </button>
+          </li>
         ))}
-      </div>
-      <Dialog open={open !== null} onOpenChange={(v) => !v && setOpen(null)} title={open ? baseName(open) : ""} description={open ?? undefined} size="lg" className="max-w-[min(94vw,1200px)]" bodyClassName="p-0">
-        {open && (
-          <a href={fileUrl(scope.project, agent, open)} target="_blank" rel="noreferrer" title="Open the picture in a new tab" className="block bg-muted/40">
-            <img src={fileUrl(scope.project, agent, open)} alt={baseName(open)} className="mx-auto block max-h-[76vh] min-h-[min(50vh,420px)] max-w-full object-contain" />
-          </a>
+      </ul>
+      <Dialog
+        open={cur !== null}
+        onOpenChange={(v) => !v && setOpen(null)}
+        title={cur ? baseName(cur) : ""}
+        description={cur ? (count > 1 ? `${at! + 1} of ${count} · ${cur}` : cur) : undefined}
+        size="lg"
+        className="max-w-[min(96vw,1320px)]"
+        bodyClassName="p-0"
+      >
+        {cur && (
+          <div className="flex flex-col">
+            <div className="relative bg-muted/40">
+              <a href={fileUrl(scope.project, agent, cur)} target="_blank" rel="noreferrer" title="Open the picture in a new tab" className="block">
+                <img key={cur} src={fileUrl(scope.project, agent, cur)} alt={baseName(cur)} className="mx-auto block max-h-[72vh] min-h-[min(46vh,400px)] max-w-full object-contain" />
+              </a>
+              {count > 1 && (
+                <>
+                  <button type="button" onClick={() => step(-1)} aria-label="Previous picture" className="absolute left-3 top-1/2 grid size-9 -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-border bg-background/90 text-foreground shadow-sm backdrop-blur hover:bg-background">
+                    <Arrow dir="left" />
+                  </button>
+                  <button type="button" onClick={() => step(1)} aria-label="Next picture" className="absolute right-3 top-1/2 grid size-9 -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-border bg-background/90 text-foreground shadow-sm backdrop-blur hover:bg-background">
+                    <Arrow dir="right" />
+                  </button>
+                </>
+              )}
+            </div>
+            {count > 1 && (
+              <div className="kn-scroll flex gap-1.5 overflow-x-auto border-t border-border px-4 py-2.5">
+                {shown.map((p, i) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setOpen(i)}
+                    aria-label={`Show ${baseName(p)}`}
+                    aria-current={i === at || undefined}
+                    className={cn("size-14 flex-none cursor-pointer overflow-hidden rounded-lg border-2 transition-opacity", i === at ? "border-foreground" : "border-transparent opacity-60 hover:opacity-100")}
+                  >
+                    <img src={fileUrl(scope.project, agent, p)} alt="" loading="lazy" className="size-full object-cover" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         )}
       </Dialog>
     </>
