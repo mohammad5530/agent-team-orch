@@ -4120,30 +4120,12 @@ def harness_handoff(g, n):
 
 
 def node_brief(g, n, harness_note=""):
-    lines = [f"Task `{n['id']}` of the work graph \"{g.get('title') or g['id']}\": {n['title']}", ""]
-    if n.get("description"):
-        lines += [n["description"].strip(), ""]
-    if n.get("spec"):
-        spec = f"It implements the OpenSpec change `{n['spec']}`. Read it first (`team spec show {n['spec']}`)"
-        if g.get("accept") == "harness":
-            spec += ". The spec keeper ticks the tasks after merge."
-        else:
-            spec += f" and tick its tasks as you finish them (`team spec task {n['spec']} TASK_ID`)."
-        lines += [spec, ""]
     hist = n.get("history") or []
-    back = [(i, h) for i, h in enumerate(hist)
-            if h.get("status") == "pending" and h.get("note") and h.get("by") in ("lead", "owner")]
     runs = [i for i, h in enumerate(hist) if h.get("status") == "running"]
-    previous_brief = runs[-2] if len(runs) > 1 else -1      # the last one is this brief, logged just before it
-    # A note left since the previous brief is always shown: a task put back after a pause or an outage keeps its
-    # attempt count, so `attempts > 1` alone hid "continue from your worktree" (3 Dec).
-    if back and (n.get("attempts", 0) > 1 or back[-1][0] > previous_brief):
-        lines += [f"This task was sent back by the {back[-1][1]['by']} with this note: {back[-1][1]['note']}", ""]
-    if harness_note:
-        lines += [harness_note, ""]
     # Open conditions from the tasks that review this one. A task sent back for them may start a fresh thread (one
     # per task), and `team dag show` lists a verdict's metadata only, so the findings travel in the brief (4 Dec:
     # builder-heavy-1 Q36 got the original brief again and had to ask the lead for the gate findings).
+    conditions = []
     if len(runs) > 1 or n.get("attempts", 0) > 1:
         for d in (g.get("nodes") or {}).values():
             res = d.get("result") or ""
@@ -4155,7 +4137,38 @@ def node_brief(g, n, harness_note=""):
             text = (text[:cut.start()] if cut else text).strip()
             if len(text) > 4000:
                 text = text[:4000].rstrip() + "\n[cut: the rest is on that task]"
-            lines += [f"Open conditions from `{d['id']}` ({d.get('agent') or '?'}), to fix in this round:", "", text, ""]
+            conditions += [f"Open conditions from `{d['id']}` ({d.get('agent') or '?'}), to fix in this round:", "", text, ""]
+    # 9 Dec (owner, on parity-6's dashboard: "got the same duplicate ticket"): a fix round opened with the whole
+    # original brief, so it read as the same task handed out twice. A fix round now says so first, puts the
+    # conditions next, and keeps the original brief at the end for reference only.
+    if conditions:
+        lines = [f"FIX ROUND for task `{n['id']}` of the work graph \"{g.get('title') or g['id']}\" ({n['title']}). "
+                 "This is not a new task: fix only the conditions below, on the same branch and worktree, "
+                 "and report a new READY with the new HEAD.", ""]
+    else:
+        lines = [f"Task `{n['id']}` of the work graph \"{g.get('title') or g['id']}\": {n['title']}", ""]
+    if n.get("description") and not conditions:
+        lines += [n["description"].strip(), ""]
+    if n.get("spec"):
+        spec = f"It implements the OpenSpec change `{n['spec']}`. Read it first (`team spec show {n['spec']}`)"
+        if g.get("accept") == "harness":
+            spec += ". The spec keeper ticks the tasks after merge."
+        else:
+            spec += f" and tick its tasks as you finish them (`team spec task {n['spec']} TASK_ID`)."
+        lines += [spec, ""]
+    back = [(i, h) for i, h in enumerate(hist)
+            if h.get("status") == "pending" and h.get("note") and h.get("by") in ("lead", "owner")]
+    previous_brief = runs[-2] if len(runs) > 1 else -1      # the last one is this brief, logged just before it
+    # A note left since the previous brief is always shown: a task put back after a pause or an outage keeps its
+    # attempt count, so `attempts > 1` alone hid "continue from your worktree" (3 Dec).
+    if back and (n.get("attempts", 0) > 1 or back[-1][0] > previous_brief):
+        lines += [f"This task was sent back by the {back[-1][1]['by']} with this note: {back[-1][1]['note']}", ""]
+    if harness_note:
+        lines += [harness_note, ""]
+    lines += conditions
+    if conditions and n.get("description"):
+        lines += ["Original brief, for reference only (already done except for the conditions above):", "",
+                  n["description"].strip(), ""]
     flag = "" if g["id"] == "main" else f" -g {g['id']}"
     outcome = ("Finish this turn with the report required by the harness."
                if g.get("accept") == "harness"
