@@ -3742,6 +3742,7 @@ def graph_edit(gid, fn):
         out = fn(g)
         for nid in g["nodes"].keys() - previous:
             node = g["nodes"][nid]
+            node.setdefault("id", nid)   # a hand-added node without an id crashed harness_ready_owner (10 Dec)
             node.setdefault("spec", "")
             node.setdefault("created", time.time())
             node.setdefault("hold", None)
@@ -4426,7 +4427,7 @@ def harness_ready_owner(g, n, ready):
     for other in g["nodes"].values():
         accepted = (other.get("harness") or {}).get("ready")
         # .get: a READY the lead accepted by hand may lack a field (gsa 9 Dec: one such entry stopped every brief pass).
-        if other["id"] != n["id"] and accepted and (accepted.get("ready") == package or accepted.get("branch") == branch):
+        if other.get("id") != n["id"] and accepted and (accepted.get("ready") == package or accepted.get("branch") == branch):
             owners.append(other["id"])
     if not owners:
         return None
