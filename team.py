@@ -4425,7 +4425,8 @@ def harness_ready_owner(g, n, ready):
     owners = []
     for other in g["nodes"].values():
         accepted = (other.get("harness") or {}).get("ready")
-        if other["id"] != n["id"] and accepted and (accepted["ready"] == package or accepted["branch"] == branch):
+        # .get: a READY the lead accepted by hand may lack a field (gsa 9 Dec: one such entry stopped every brief pass).
+        if other["id"] != n["id"] and accepted and (accepted.get("ready") == package or accepted.get("branch") == branch):
             owners.append(other["id"])
     if not owners:
         return None
