@@ -5163,29 +5163,22 @@ SEARCH_PROGRAMS = ("rg", "grep", "egrep", "fgrep", "findstr", "select-string", "
 
 def hooks_path_changed(command):
     """True when a command sets or overrides core.hooksPath. Reading it is allowed: builders check that it is unset
-    (`git config --get core.hooksPath`), and that check was refused on 9 Dec. Refused: `git -c core.hooksPath=...`,
-    `git config core.hooksPath <value>`, and any other program than a plain text search that names the setting."""
-    for words in shell_command_words(command):
-        exe = shell_program(words[0]).removesuffix(".exe")
-        low = [shell_value(w).lower() for w in words]
-        if not any("core.hookspath" in w for w in low):
-            continue
-        if exe in ("pwsh", "powershell", "cmd", "sh", "bash", "zsh") and any(
-                w in ("-c", "-lc", "-command", "/c", "/k") for w in low[1:]):
-            continue
-        if exe in SEARCH_PROGRAMS or (exe == "git" and "grep" in low[1:3]):
-            continue
-        if exe != "git":
+    (`git config --get core.hooksPath`). Checked on the text, segment by segment, because heavily quoted pwsh -Command
+    lines are not split reliably into words (9 Dec: archaeology-6's read was refused inside a long quoted command).
+    Refused: `core.hooksPath=` (git -c), and `config ... core.hooksPath <value>` without a read flag."""
+    c = " ".join(str(command).split()).lower()
+    for m in re.finditer(r"core\.hookspath", c):
+        after = c[m.end():]
+        if re.match(r"\s*=", after):
             return True
-        if any(w.startswith("core.hookspath=") for w in low):
-            return True
-        if "config" not in low:
-            return True
-        rest = low[low.index("config") + 1:]
-        if any(w in ("--get", "--get-all", "--get-regexp", "-l", "--list") for w in rest):
+        start = max(c.rfind(x, 0, m.start()) for x in (";", "|", "&", "(", "{"))
+        seg = c[start + 1:m.start()]
+        if not re.search(r"\bconfig\b", seg):
+            continue          # a mention: a search pattern, a message, a file read
+        if re.search(r"(^|\s)(--get|--get-all|--get-regexp|-l|--list|--unset|--unset-all|--show-origin\s+--get)(\s|$)", seg):
             continue
-        key = next(i for i, w in enumerate(rest) if "core.hookspath" in w)
-        if any(not w.startswith("-") for w in rest[key + 1:]):
+        value = re.match(r"\s*['\"]?([^\s;|&'\")}]+)", after)
+        if value and not value.group(1).startswith("-"):
             return True
     return False
 
