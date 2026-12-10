@@ -5212,7 +5212,13 @@ def denied_outside_search(command, want):
 # position can match only one way. The old form let a backslash match two alternatives and backtracked exponentially
 # on long backslash runs with an escaped quote and no closing quote. Python's re holds the GIL while it backtracks, so
 # the turn watchdog never ran and archaeology-5's turn hung for hours (gsa, 6 Dec).
-SHELL_WORD_RE = re.compile(r'''"[^"\\]*(?:\\.[^"\\]*)*"|"[^"]*"|'(?:''|[^'])*'|[^\s;|&(){}"']+|[;\n|&(){}]+''')
+# Quoted and bare pieces with no space between them are one word, as in the shell: parity-6's
+# `-Command "rg ... | Where-Object {"'$_ -match '"'proof'}"` was split into three words, so its script was not
+# unwrapped and a search for the word Sqlcmd in it stopped the turn (gsa, 10 Dec). A bare piece is one character per
+# step, so the repeated group cannot backtrack over a long run of letters.
+SHELL_PIECE = r'''"[^"\\]*(?:\\.[^"\\]*)*"|"[^"]*"|'(?:''|[^'])*'|[^\s;|&(){}"']'''
+SHELL_WORD_RE = re.compile(r"(?:" + SHELL_PIECE + r")+|[;\n|&(){}]+")
+SHELL_PIECE_RE = re.compile(SHELL_PIECE + r"""|["']""")
 
 
 def shell_command_words(command, depth=0):
@@ -5228,7 +5234,9 @@ def shell_command_words(command, depth=0):
 
 
 def shell_value(word):
-    return word[1:-1] if word.startswith(("'", '"')) else word
+    """The word with its quotes removed, piece by piece (`"a"'b'c` is `abc`)."""
+    return "".join(p[1:-1] if len(p) >= 2 and p[0] in "'\"" and p[-1] == p[0] else p
+                   for p in SHELL_PIECE_RE.findall(word))
 
 
 def shell_program(word):

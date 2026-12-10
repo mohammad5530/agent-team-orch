@@ -108,6 +108,19 @@ class LoggingTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn("it must not run", team.command_breach(agent, command))
 
+    def test_joined_quote_pieces_are_one_word(self):
+        # gsa 10 Dec: parity-6 spliced quotes inside a pwsh -Command script; the pieces were split into three words, the
+        # script was not unwrapped, and a search for the word Sqlcmd stopped the turn.
+        agent = {"name": "x", "limits": {"deny_commands": ["sqlcmd"]}}
+        search = ('"pwsh.exe" -Command "rg -n \'docker|Sqlcmd\' a.cs; Get-ChildItem . -Name | '
+                  'Where-Object {"\'$_ -match \'"\'scratch|proof\'}"')
+        self.assertIsNone(team.command_breach(agent, search))
+        self.assertEqual(team.shell_value('"a"\'b\'c'), "abc")
+        for command in (search.replace("Get-ChildItem . -Name", "sqlcmd -S x"), "s\"ql\"cmd -S x; sqlcmd -Q 1",
+                        '"pwsh" -Command "x"\'; sqlcmd -S y\''):
+            with self.subTest(command=command):
+                self.assertIn("it must not run", team.command_breach(agent, command))
+
     def test_a_quoted_search_with_long_backslash_runs_is_split_quickly(self):
         # gsa 6 Dec: archaeology-5 ran this pwsh-wrapped rg (names changed); the old quoted-word regex backtracked for
         # hours while holding the GIL, so the turn hung and its watchdog never fired.
