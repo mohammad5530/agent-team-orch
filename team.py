@@ -5134,6 +5134,13 @@ def command_breach(a, command):
         if want and re.search(r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])", c):
             if denied_outside_search(command, want):
                 return f"it must not run `{d}`"
+    # Git hooks are never bypassed or redirected, for every agent (9 Dec: builder-heavy-1 committed with a
+    # core.hooksPath override, skipping the commit-msg hook). A deny_commands entry cannot catch this one, because
+    # the setting is followed by '=' and a value, so it is checked here.
+    if "core.hookspath" in c and denied_outside_search(command.replace("=", " "), "core.hookspath"):
+        return "it must not set or override core.hooksPath"
+    if re.search(r"(^|\s)--no-verify(\s|$)", c) and re.search(r"\bgit\b", c) and denied_outside_search(command, "--no-verify"):
+        return "it must not skip git hooks with --no-verify"
     if re.search(r"\bteam\b", command, re.I):
         import contextlib
         import io
