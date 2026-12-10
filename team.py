@@ -4491,8 +4491,26 @@ def harness_expand_shas(n, report):
     except Exception:
         pass
 
+    def resolves(sha):
+        for root in roots:
+            try:
+                out = subprocess.run(["git", "-C", root, "cat-file", "-e", sha + "^{commit}"],
+                                     capture_output=True, timeout=20, creationflags=NO_WINDOW)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if out.returncode == 0:
+                return True
+        return False
+
     def expand(m):
         short = m.group(2)
+        if len(short) == 40:
+            # A full SHA with a typo in its tail (gsa 10 Dec: parity-3's READY named 42bae35acb9b5b81..., the commit is
+            # 42bae35acb9b898e...): keep it when it resolves, otherwise expand its first 12 characters if they name
+            # exactly one commit. Anything else stays as it is.
+            if resolves(short):
+                return m.group(0)
+            short = short[:12]
         for root in roots:
             try:
                 out = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "-q", short + "^{commit}"],
@@ -4503,7 +4521,7 @@ def harness_expand_shas(n, report):
             if out.returncode == 0 and HARNESS_SHA.fullmatch(full) and full.startswith(short.lower()):
                 return m.group(1) + full
         return m.group(0)
-    return re.sub(r"^(\W*(?:HEAD|BASE):\W*)([0-9a-fA-F]{7,39})(?![0-9a-fA-F])", expand, report, flags=re.M)
+    return re.sub(r"^(\W*(?:HEAD|BASE):\W*)([0-9a-fA-F]{7,40})(?![0-9a-fA-F])", expand, report, flags=re.M)
 
 
 def harness_same_package(build, ready, package):

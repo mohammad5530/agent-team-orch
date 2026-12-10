@@ -728,5 +728,26 @@ class HarnessTargetTests(unittest.TestCase):
         self.assertEqual(team.harness_target(g, g["nodes"]["cr-pkg"])["harness"]["ready"]["head"], old)
 
 
+class ExpandShaTests(unittest.TestCase):
+    """10 Dec: parity-3's READY named a full HEAD with a typo in its tail, so both gates' verdicts could not match."""
+
+    def test_a_full_sha_with_a_wrong_tail_is_corrected_from_its_prefix(self):
+        with tempfile.TemporaryDirectory(prefix=".team-test-", dir=Path.cwd()) as repo:
+            git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(git[:3] + ["init", "-q"], check=True)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            head = subprocess.run(git[:3] + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            wrong = head[:12] + ("0" if head[12] != "0" else "1") * 28
+            unknown = ("f" if head[0] != "f" else "e") * 40
+            with patch.object(team, "read_json", return_value={"cwd": repo}), \
+                    patch.object(team, "agent_dir", return_value=Path(repo)), \
+                    patch.object(team, "project_info", side_effect=Exception("no project")):
+                n = {"agent": "parity-3"}
+                self.assertEqual(team.harness_expand_shas(n, f"READY: pkg\nHEAD: {wrong}\n"), f"READY: pkg\nHEAD: {head}\n")
+                self.assertEqual(team.harness_expand_shas(n, f"HEAD: {head}\n"), f"HEAD: {head}\n")
+                self.assertEqual(team.harness_expand_shas(n, f"HEAD: {unknown}\n"), f"HEAD: {unknown}\n")
+                self.assertEqual(team.harness_expand_shas(n, f"HEAD: {head[:8]}\n"), f"HEAD: {head}\n")
+
+
 if __name__ == "__main__":
     unittest.main()
