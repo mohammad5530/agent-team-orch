@@ -5137,7 +5137,7 @@ def command_breach(a, command):
     # Git hooks are never bypassed or redirected, for every agent (9 Dec: builder-heavy-1 committed with a
     # core.hooksPath override, skipping the commit-msg hook). A deny_commands entry cannot catch this one, because
     # the setting is followed by '=' and a value, so it is checked here.
-    if "core.hookspath" in c and denied_outside_search(command.replace("=", " "), "core.hookspath"):
+    if "core.hookspath" in c and hooks_path_changed(command):
         return "it must not set or override core.hooksPath"
     if re.search(r"(^|\s)--no-verify(\s|$)", c) and re.search(r"\bgit\b", c) and denied_outside_search(command, "--no-verify"):
         return "it must not skip git hooks with --no-verify"
@@ -5158,6 +5158,35 @@ def command_breach(a, command):
 
 
 SEARCH_PROGRAMS = ("rg", "grep", "egrep", "fgrep", "findstr", "select-string", "sls", "ag")
+
+
+def hooks_path_changed(command):
+    """True when a command sets or overrides core.hooksPath. Reading it is allowed: builders check that it is unset
+    (`git config --get core.hooksPath`), and that check was refused on 9 Dec. Refused: `git -c core.hooksPath=...`,
+    `git config core.hooksPath <value>`, and any other program than a plain text search that names the setting."""
+    for words in shell_command_words(command):
+        exe = shell_program(words[0]).removesuffix(".exe")
+        low = [shell_value(w).lower() for w in words]
+        if not any("core.hookspath" in w for w in low):
+            continue
+        if exe in ("pwsh", "powershell", "cmd", "sh", "bash", "zsh") and any(
+                w in ("-c", "-lc", "-command", "/c", "/k") for w in low[1:]):
+            continue
+        if exe in SEARCH_PROGRAMS or (exe == "git" and "grep" in low[1:3]):
+            continue
+        if exe != "git":
+            return True
+        if any(w.startswith("core.hookspath=") for w in low):
+            return True
+        if "config" not in low:
+            return True
+        rest = low[low.index("config") + 1:]
+        if any(w in ("--get", "--get-all", "--get-regexp", "-l", "--list") for w in rest):
+            continue
+        key = next(i for i, w in enumerate(rest) if "core.hookspath" in w)
+        if any(not w.startswith("-") for w in rest[key + 1:]):
+            return True
+    return False
 
 
 def denied_outside_search(command, want):
