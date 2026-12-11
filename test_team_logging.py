@@ -121,6 +121,56 @@ class LoggingTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn("it must not run", team.command_breach(agent, command))
 
+    def test_a_denied_word_in_text_or_a_pattern_is_not_a_command(self):
+        # gsa 10 Dec: two turns were stopped for naming sqlpackage without running it: a -match pattern in a pwsh
+        # -Command script (quotes spliced bash-style), and a here-string of Python piped to python.
+        agent = {"name": "x", "limits": {"deny_commands": ["sqlpackage"]}}
+        pwsh = '"C:' + BSL + 'Program Files' + BSL + 'PowerShell' + BSL + '7' + BSL + 'pwsh.exe"'
+        listing = ' -Command \'Get-ChildItem -Directory -Name -LiteralPath "$env:USERPROFILE/.nuget/packages" | ' \
+                  'Where-Object { $_ -match \''
+        script = ("import pathlib\np = pathlib.Path('src/Deploy.cs')\n"
+                  "p.write_text(p.read_text().replace('RunSqlPackage()', 'Publish()').replace('sqlpackage', 'dacfx'))\n"
+                  "print('sqlpackage removed')")
+        for command in (
+                pwsh + listing + '"\'dacfx|sqlpackage\' }\'',                    # as reported, quote left open
+                pwsh + listing + '"\'"\'dacfx|sqlpackage\'"\'"\' }\'',           # the full '"'"' splice
+                pwsh + ' -Command "@\'\n' + script + '\n\'@ | python -"',
+                "pwsh -Command '@\"\n" + script.replace("'", "'\"'\"'") + "\n\"@ | python -'",
+                "python - <<'EOF'\n" + script + "\nEOF",
+                "bash -lc \"python - <<'EOF'\n" + script.replace("'", "") + "\nEOF\n\"",
+                "cat > note.txt <<EOF\nsqlpackage /a:Publish\nEOF",
+                'Write-Output "sqlpackage is not installed"',
+                "echo 'run sqlpackage later'",
+                "Get-ChildItem | Where-Object { $_.Name -like '*sqlpackage*' }",
+                "pwsh -Command \"Get-Content a.cs | Where-Object { $_ -notmatch 'sqlpackage' }\""):
+            with self.subTest(command=command):
+                self.assertIsNone(team.command_breach(agent, command))
+        for command in (
+                "sqlpackage /Action:Publish /SourceFile:a.dacpac",
+                'pwsh -Command "sqlpackage /a:Extract"',
+                '''pwsh -Command "& 'C:''' + BSL + 'tools' + BSL + '''sqlpackage.exe' /a:Publish"''',
+                "& 'C:" + BSL + "Program Files" + BSL + "SqlPackage" + BSL + "SqlPackage.exe' /a:Publish",
+                "cmd /c sqlpackage /a:Publish",
+                "Get-Item x | sqlpackage",
+                ". ./sqlpackage.ps1",
+                "@'\nsqlpackage /a:Publish\n'@ | pwsh -Command -",
+                "iex @'\nsqlpackage /a:Publish\n'@",
+                "bash <<EOF\nsqlpackage /a:Publish\nEOF",
+                "cat <<'EOF' | sh\nsqlpackage /a:Publish\nEOF",
+                "python - <<EOF\nprint(1)\nEOF\nsqlpackage /a:Publish",
+                "python - <<EOF\nsqlpackage /a:Publish",                       # unclosed heredoc: still checked
+                "echo sqlpackage /a:Publish",
+                'echo "sqlpackage /a:Publish" | bash',
+                '$(echo "sqlpackage") /a:Publish',
+                'Get-ChildItem | Where-Object { $_ -match "x" }; sqlpackage /a:Publish',
+                # A body run by an interpreter is code: it breaches when it names the tool and starts a process.
+                pwsh + ' -Command "@\'\nimport subprocess\nsubprocess.run([\'sqlpackage\', \'/a:Publish\'])\n\'@ | python -"',
+                "python - <<EOF\nimport os\nos.system('sqlpackage /a:x')\nEOF",
+                "node - <<'EOF'\nrequire('child_process').execSync('sqlpackage /a:x')\nEOF",
+                "@'\nsystem(\"sqlpackage /a:x\")\n'@ | perl -"):
+            with self.subTest(command=command):
+                self.assertIn("it must not run", team.command_breach(agent, command))
+
     def test_a_quoted_search_with_long_backslash_runs_is_split_quickly(self):
         # gsa 6 Dec: archaeology-5 ran this pwsh-wrapped rg (names changed); the old quoted-word regex backtracked for
         # hours while holding the GIL, so the turn hung and its watchdog never fired.

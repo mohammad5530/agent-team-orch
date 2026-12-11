@@ -5151,7 +5151,9 @@ def command_breach(a, command):
                 return f"it must not run `{d}`"
             continue
         want = " ".join(d.split()).lower()
-        if want and re.search(r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])", c):
+        # A plain substring gate: `& 'C:\tools\SqlPackage.exe'` has no word boundary before the name, so the program
+        # check in denied_outside_search must see it.
+        if want and want in c:
             if denied_outside_search(command, want):
                 return f"it must not run `{d}`"
     # Git hooks are never bypassed or redirected, for every agent (9 Dec: builder-heavy-1 committed with a
@@ -5212,18 +5214,116 @@ def denied_outside_search(command, want):
     `python -c "...sqlcmd..."` are still refused. A search with --pre (rg runs that program) is not a plain search.
     """
     pattern = r"(^|[\s;&|(\"'`])" + re.escape(want) + r"($|[\s;&|)\"'`])"
+    want_words = want.split()
+    # gsa 10 Dec: `Write-Output "..."` text and quoted -match / -like patterns are data too, unless the text can reach a
+    # shell (piped into one, or run by $(...) / backticks); then they are checked like everything else.
+    text_is_data = not TEXT_REACHES_SHELL_RE.search(" ".join(str(command).split()).lower())
     for words in shell_command_words(command):
-        exe = shell_program(words[0]).removesuffix(".exe")
+        if words[0] == CODE_BODY:
+            # Code run by python, node, ruby, perl or Rscript: refused when it names the tool and starts a process.
+            if want in words[1].lower() and PROCESS_START_RE.search(words[1]):
+                return True
+            continue
         low = [shell_value(w).lower() for w in words]
+        # Command position, by program name: `& 'C:\tools\SqlPackage.exe' /a:Publish`, `. .\sqlpackage.ps1`.
+        named = low[1:] if low[0] == "." and len(low) > 1 else low
+        program = re.split(r"[/\\]", named[0])[-1]
+        if [re.sub(r"\.(exe|cmd|bat|com|ps1)$", "", program)] + named[1:len(want_words)] == want_words or \
+                [program] + named[1:len(want_words)] == want_words:
+            return True
+        exe = shell_program(words[0]).removesuffix(".exe")
         if exe in ("pwsh", "powershell", "cmd", "sh", "bash", "zsh") and any(
                 w in ("-c", "-lc", "-command", "/c", "/k") for w in low[1:]):
             continue
         if (exe in SEARCH_PROGRAMS or (exe == "git" and "grep" in low[1:3])) and not any(
                 w == "--pre" or w.startswith("--pre=") for w in low):
             continue
+        if text_is_data:
+            quoted = [w[:1] in ("'", '"') for w in words]
+            words = [w for i, w in enumerate(words)
+                     if not (quoted[i] and i > 0 and (exe in TEXT_PROGRAMS or PATTERN_OPERATOR_RE.fullmatch(low[i - 1])))]
         if re.search(pattern, " ".join(" ".join(words).split()).lower()):
             return True
     return False
+
+
+# Programs whose quoted arguments are text to print, and PowerShell operators whose quoted right side is a pattern or
+# a value: `Where-Object { $_ -match 'dacfx|sqlpackage' }` names sqlpackage without running it.
+TEXT_PROGRAMS = ("echo", "printf", "write-output", "write-host")
+PATTERN_OPERATOR_RE = re.compile(r"-[ci]?(?:not)?(?:match|like|contains|in)|-[ci]?(?:eq|ne|replace|split)")
+TEXT_REACHES_SHELL_RE = re.compile(
+    r"\|\s*&?\s*['\"]?(?:[^\s'\"|;&]*[/\\])?(?:sh|bash|zsh|dash|ksh|pwsh|powershell|cmd|iex|invoke-expression)"
+    r"(?:\.exe)?(?![\w.-])|(?:\$\(|`)\s*(?:echo|printf|write-output|write-host)\b")
+# Programs that read a here-string or heredoc body as a script: its commands are checked. Fed to anything else
+# (`cat <<EOF > a.txt`) the body is data.
+SCRIPT_READERS = ("pwsh", "powershell", "cmd", "sh", "bash", "zsh", "dash", "ksh", "iex", "invoke-expression",
+                  "invoke-command", "icm")
+# Interpreters that run a body as code (`@'...'@ | python -`, `node - <<EOF`). The code may name a denied tool because it
+# edits files that mention it (gsa 10 Dec), so the body breaches only when it also starts a process.
+CODE_READER_RE = re.compile(r"py|python(?:\d+(?:\.\d+)?)?|node|ruby|perl|rscript")
+PROCESS_START_RE = re.compile(
+    r"subprocess|os\.system|os\.popen|popen|os\.exec|os\.spawn|pty\.|child_process|execsync|spawnsync|exec\(|"
+    r"system\(|`|io\.popen|%x[({\[]|qx[({\[/]|process\.start|processstartinfo|ctypes", re.I)
+# shell_command_words yields a code body fed to an interpreter as [CODE_BODY, body].
+CODE_BODY = "\0code-body"
+# A PowerShell here-string: @' or @" at the end of a line, closed by '@ or "@ at the start of a later line.
+HERE_STRING_RE = re.compile(r"""@(['"])[ \t]*\r?\n(.*?)\r?\n[ \t]*\1@""", re.S)
+HEREDOC_RE = re.compile(r"""(?<!<)<<(?!<)-?[ \t]*(['"]?)([A-Za-z_][\w.-]*)\1""")
+
+
+def block_reader(text):
+    """How a here-string or heredoc fed to this text is read: "shell" (run as commands), "code" (run by an interpreter
+    such as python) or None (data). Any interpreter counts, not only `python -`, so an unclear case is still checked."""
+    programs = [shell_program(w).removesuffix(".exe") for w in SHELL_WORD_RE.findall(text)
+                if not re.fullmatch(r"[;\n|&(){}]+", w)]
+    if any(p in SCRIPT_READERS or "scriptblock" in p for p in programs):
+        return "shell"
+    if any(CODE_READER_RE.fullmatch(p) for p in programs):
+        return "code"
+    return None
+
+
+def _block_consumer_start(text, at):
+    return max(text.rfind(x, 0, at) for x in (";", "|", "&", "\n", '"', "'", "{")) + 1
+
+
+def split_data_blocks(command):
+    """Take PowerShell here-strings and heredoc bodies out of a command, because they are text handed to a program
+    (gsa 10 Dec: `pwsh -Command "@'<python editing C# that mentions sqlpackage>'@ | python -"` stopped the turn).
+    Returns the command without them, and the bodies a shell reads as a script (`@'...'@ | pwsh -`, `iex @'...'@`,
+    `bash <<EOF`), which the caller checks as commands, and the bodies an interpreter runs (`@'...'@ | python -`,
+    `python - <<EOF`), which are checked as code. An unclosed block is left in place, so its text is checked."""
+    scripts, code = [], []
+    found = {"shell": scripts, "code": code}
+
+    def here_string(m):
+        line_end = command.find("\n", m.end())
+        consumer = command[_block_consumer_start(command, m.start()):m.start()] + \
+            command[m.end():len(command) if line_end < 0 else line_end]
+        reader = block_reader(consumer)
+        if reader:
+            found[reader].append(m.group(2))
+        return "''"
+
+    command = HERE_STRING_RE.sub(here_string, command)
+    out, pos, at = [], 0, 0
+    while True:
+        m = HEREDOC_RE.search(command, at)
+        nl = command.find("\n", m.end()) if m else -1
+        if nl < 0:
+            break
+        at = m.end()
+        end = re.compile(r"^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*\r?$", re.M).search(command, nl + 1)
+        if not end:
+            continue          # `1 << shift` in code, or an unclosed heredoc: left in place
+        consumer = command[_block_consumer_start(command, m.start()):m.start()] + command[m.end():nl]
+        reader = block_reader(consumer)
+        if reader:
+            found[reader].append(command[nl + 1:end.start()])
+        out.append(command[pos:nl + 1])
+        pos = at = end.end()
+    out.append(command[pos:])
+    return "".join(out), scripts, code
 
 
 # A double-quoted word is read with an unrolled loop, falling back to the plain span up to the next quote, so each
@@ -5234,13 +5334,22 @@ def denied_outside_search(command, want):
 # `-Command "rg ... | Where-Object {"'$_ -match '"'proof'}"` was split into three words, so its script was not
 # unwrapped and a search for the word Sqlcmd in it stopped the turn (gsa, 10 Dec). A bare piece is one character per
 # step, so the repeated group cannot backtrack over a long run of letters.
-SHELL_PIECE = r'''"[^"\\]*(?:\\.[^"\\]*)*"|"[^"]*"|'(?:''|[^'])*'|[^\s;|&(){}"']'''
+# A quote that is never closed runs to the end of the text, as the shell reads it (gsa 10 Dec: a -Command script with a
+# spliced, unclosed quote lost the quote, so `-match` and its pattern were split apart and the pattern was read as a
+# command). Such a command does not parse, so nothing in it runs.
+SHELL_PIECE = r'''"[^"\\]*(?:\\.[^"\\]*)*"|"[^"]*"|"[^"]*\Z|'(?:''|[^'])*'|'[^']*\Z|[^\s;|&(){}"']'''
 SHELL_WORD_RE = re.compile(r"(?:" + SHELL_PIECE + r")+|[;\n|&(){}]+")
 SHELL_PIECE_RE = re.compile(SHELL_PIECE + r"""|["']""")
 
 
 def shell_command_words(command, depth=0):
-    """Yield command arguments for shell segments and common shell wrappers."""
+    """Yield command arguments for shell segments and common shell wrappers. Here-string and heredoc bodies are left
+    out unless a shell reads them; a body an interpreter runs is yielded as [CODE_BODY, body] (split_data_blocks)."""
+    command, scripts, code = split_data_blocks(command)
+    for script in scripts:
+        yield from shell_command_words(script, depth + 1)
+    for body in code:
+        yield [CODE_BODY, body]
     words = []
     for token in SHELL_WORD_RE.findall(command) + [";"]:
         if re.fullmatch(r"[;\n|&(){}]+", token):
@@ -5252,9 +5361,9 @@ def shell_command_words(command, depth=0):
 
 
 def shell_value(word):
-    """The word with its quotes removed, piece by piece (`"a"'b'c` is `abc`)."""
-    return "".join(p[1:-1] if len(p) >= 2 and p[0] in "'\"" and p[-1] == p[0] else p
-                   for p in SHELL_PIECE_RE.findall(word))
+    """The word with its quotes removed, piece by piece (`"a"'b'c` is `abc`; an unclosed `"a` is `a`)."""
+    return "".join(p[1:-1] if len(p) >= 2 and p[0] in "'\"" and p[-1] == p[0] else p[1:] if p[:1] in ("'", '"')
+                   else p for p in SHELL_PIECE_RE.findall(word))
 
 
 def shell_program(word):
