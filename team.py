@@ -4581,6 +4581,9 @@ def harness_accept(g, n, report, res):
         return harness_accept_build(g, n, ready, res)
     if re.match(r"^archaeology(?:-|$)", n.get("agent") or "") and re.match(r"\s*FACTS:[^\S\r\n]*\S", report or ""):
         return "done", "accepted FACTS report"
+    first_line = next((line.strip() for line in (report or "").splitlines() if line.strip()), "")
+    if re.match(r"^(?:\*\*\s*)?(?:NOT READY|BLOCKED)\b", first_line, re.I):
+        return "blocked", first_line
     return "review", "waiting for the lead's check"
 
 
@@ -4604,6 +4607,8 @@ def record_task_result(g, nid, agent, status, report, turn, error, breaches, att
     if status == "ok" and harness and not breaches:
         result = harness_expand_shas(n, result)
         n["status"], note = harness_accept(g, n, result, res)
+        if n["status"] == "blocked":
+            n["error"] = note
     elif status == "ok":
         n["status"] = "done" if g.get("auto_accept") and not breaches else "review"
         note = "turn finished" + ("" if n["status"] == "done" else "; waiting for the lead's check") \

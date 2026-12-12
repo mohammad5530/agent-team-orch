@@ -503,6 +503,31 @@ print(sys.argv[2])
         self.assertIn(f"fidelity verdict approve at {head}", log)
         self.assertIn(f"quality verdict approve at {head}", log)
 
+    def test_harness_build_unfinished_reports_are_blocked(self):
+        name = self.agent["name"]
+        reports = (
+            ("ready", "READY: fixture-package\nREPO: core\nBRANCH: main\nHEAD: " + "1" * 40
+             + "\nBASE: " + "2" * 40 + "\nHANDOFF: work/handoffs/fixture.md\nCHECKS: passed", "done", None,
+             "accepted READY at " + "1" * 40 + " (round 1)"),
+            ("not-ready", "NOT READY: test lane still running\nMore detail", "blocked",
+             "NOT READY: test lane still running", "NOT READY: test lane still running"),
+            ("blocked", "BLOCKED: waiting on the recording\nMore detail", "blocked",
+             "BLOCKED: waiting on the recording", "BLOCKED: waiting on the recording"),
+            ("bold-blocked", "  **BLOCKED: waiting for the lead**\nMore detail", "blocked",
+             "**BLOCKED: waiting for the lead**", "**BLOCKED: waiting for the lead**"),
+            ("plain", "The recording is still in progress.\nMore detail", "review",
+             None, "waiting for the lead's check"),
+        )
+        self.graph(*[dict(id=task, agent=name) for task, *_ in reports])
+        for task, report, expected_status, expected_error, expected_note in reports:
+            with self.subTest(task=task):
+                self.running(task, name)
+                team.dag_turn_done("main", task, name, "ok", report, 1, advance=False)
+                node = self.node(task)
+                self.assertEqual(node["status"], expected_status)
+                self.assertEqual(node.get("error"), expected_error)
+                self.assertEqual(node["history"][-1]["note"], expected_note)
+
     def report_ready(self, task, package, branch, turn=1):
         name = self.agent["name"]
         head, base = "1" * 40, "2" * 40
