@@ -4042,7 +4042,9 @@ def harness_ready(n, report=None):
         ready = harness_fields(report, HARNESS_READY)
         if ready:
             ready["repo"] = harness_repo(ready["repo"])
-    return ready if ready and ready["repo"] in ("core", "admin") else None
+    # 16 Dec 00:4x (lead): a READY record without "repo" (hand-written on a review task) raised KeyError here and
+    # sync-branches crashed every pass from 22:48 to 00:37, so no READY head got its pre-review or lanes.
+    return ready if ready and ready.get("repo") in ("core", "admin") else None
 
 
 def harness_repo(repo):
