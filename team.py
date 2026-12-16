@@ -4943,6 +4943,10 @@ def cmd_dag(args):
             name = os.environ.get("TEAM_AGENT")
             blocked = n.get("status") == "blocked"
             resumes = name and blocked and status in ("running", "done")
+            # gsa 16 Dec: builder-4 set mbr-managed-deposit-r2 blocked (a question) 70 s after the lead had skipped it;
+            # answering the question then requeued it and the duplicate ran again. A closed task stays closed.
+            if name and status and n.get("status") in ("done", "skipped"):
+                die(f"{nid} is {n['status']}; the lead closed it. Stop work on it and tell the lead if you think that is wrong.")
             if name and (blocked or status == "blocked"):
                 if n.get("agent") != name:
                     die(f"{nid} is assigned to another agent. Ask the lead.")
