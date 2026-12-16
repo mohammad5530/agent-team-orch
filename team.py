@@ -4470,11 +4470,8 @@ def harness_accept_build(g, n, ready, res=None):
     return "done", f"accepted READY at {ready['head']} (round {state['round']})"
 
 
-def harness_expand_shas(n, report):
-    """Agents often send a short HEAD or BASE (8 or 12 characters). Expand one that names exactly one commit in the
-    agent's own clone; a garbled SHA does not resolve and stays as it is, so the report still waits for the lead."""
-    if not report or not n.get("agent") or not re.search(r"^\W*(?:HEAD|BASE):", report, re.M):
-        return report
+def harness_roots(n, report):
+    """The clones a report's SHAs may live in: the agent's own, the project root and the REPO line's sibling."""
     a = read_json(agent_dir(n["agent"]) / "agent.json") or {}
     roots = [r for r in [a.get("cwd"), *(a.get("add_dirs") or [])] if r and Path(r).is_dir()]
     # Agents that run outside the team (desktop sessions) have no clone here: try the project root and the
@@ -4490,6 +4487,27 @@ def harness_expand_shas(n, report):
                 roots.append(str(sibling))
     except Exception:
         pass
+    return roots
+
+
+def harness_sha_resolves(roots, sha):
+    for root in roots:
+        try:
+            out = subprocess.run(["git", "-C", root, "cat-file", "-e", sha + "^{commit}"],
+                                 capture_output=True, timeout=20, creationflags=NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out.returncode == 0:
+            return True
+    return False
+
+
+def harness_expand_shas(n, report):
+    """Agents often send a short HEAD or BASE (8 or 12 characters). Expand one that names exactly one commit in the
+    agent's own clone; a garbled SHA does not resolve and stays as it is, so the report still waits for the lead."""
+    if not report or not n.get("agent") or not re.search(r"^\W*(?:HEAD|BASE):", report, re.M):
+        return report
+    roots = harness_roots(n, report)
 
     def resolves(sha):
         for root in roots:
@@ -4578,6 +4596,11 @@ def harness_accept(g, n, report, res):
     if harness_gate(n):
         return harness_accept_review(g, n, report, res)
     if ready := harness_ready(n, report or ""):
+        # gsa 15 Dec: apps-claims-management-1-2 was re-accepted at 4ab74e4fa0a71a7b..., a garbled HEAD (the commit
+        # is 4ab74e4fa8aa3377...), and its code review could not find the commit. A HEAD that names no commit in
+        # any clone waits for the lead.
+        if n.get("agent") and not harness_sha_resolves(harness_roots(n, report or ""), ready["head"]):
+            return "review", f"READY HEAD {ready['head']} is not a commit in the agent's clone or the project; send the exact HEAD"
         return harness_accept_build(g, n, ready, res)
     if re.match(r"^archaeology(?:-|$)", n.get("agent") or "") and re.match(r"\s*FACTS:[^\S\r\n]*\S", report or ""):
         return "done", "accepted FACTS report"
