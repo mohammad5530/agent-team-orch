@@ -4024,6 +4024,8 @@ def harness_target(g, n, report=None):
             same = [b for b in builds if (harness_ready(b) or {}).get("head") == verdict["head"]]
             if len(same) == 1:
                 return same[0]
+            if same and len({harness_ready(b)["branch"] for b in same}) == 1:
+                return max(same, key=lambda b: b.get("ended") or 0)
         readies = [harness_ready(b) for b in builds]
         if all(readies) and len({r["branch"] for r in readies}) == 1:
             return max(builds, key=lambda b: b.get("ended") or 0)
@@ -4544,13 +4546,17 @@ def harness_expand_shas(n, report):
     return re.sub(r"^(\W*(?:HEAD|BASE):\W*)([0-9a-fA-F]{7,40})(?![0-9a-fA-F])", expand, report, flags=re.M)
 
 
-def harness_same_package(build, ready, package):
+def harness_same_package(build, ready, package, dependencies=()):
     """A verdict at the build's exact HEAD names the package by its READY name, its branch, the build task
     or the WP id in the handoff; any of these identifies the same package."""
     def bare(name):
         name = (name or "").strip().strip("`").lower()
         return name[3:] if name.startswith(("wp/", "wp-")) else name
     names = {ready["ready"], ready["branch"], build["id"], Path(ready.get("handoff") or "").stem}
+    for dep in dependencies:
+        previous = harness_ready(dep) if not harness_gate(dep) else None
+        if previous and previous["branch"] == ready["branch"]:
+            names.update((previous["ready"], Path(previous.get("handoff") or "").stem))
     return bare(package) in {bare(x) for x in names if x}
 
 
@@ -4558,7 +4564,9 @@ def harness_accept_review(g, n, report, res):
     build = harness_target(g, n, report)
     verdict = harness_verdict(n, report)
     ready = harness_ready(build) if build else None
-    if verdict and ready and verdict["head"] == ready["head"] and harness_same_package(build, ready, verdict["package"]):
+    dependencies = [g["nodes"][dep] for dep in n.get("deps") or [] if dep in g["nodes"]]
+    if verdict and ready and verdict["head"] == ready["head"] and harness_same_package(
+            build, ready, verdict["package"], dependencies):
         verdict["package"] = ready["ready"]
     if not verdict or not ready or verdict["head"] != ready["head"] or verdict["package"] != ready["ready"]:
         return "review", "expected a VERDICT for this gate, package and current build HEAD"

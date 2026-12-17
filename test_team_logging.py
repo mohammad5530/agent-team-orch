@@ -802,6 +802,49 @@ class HarnessTargetTests(unittest.TestCase):
         g, old, _ = self.graph("done")
         self.assertEqual(team.harness_target(g, g["nodes"]["cr-pkg"])["harness"]["ready"]["head"], old)
 
+    def branch_alias_graph(self):
+        head, base = "e" * 40, "a" * 40
+        def build(nid, sha, ended, branch="wp/current", package="current", handoff=None):
+            return dict(id=nid, agent="builder-1", status="done", ended=ended, harness=dict(
+                ready=dict(ready=package, repo="core", branch=branch, head=sha, handoff=handoff)))
+        nodes = {
+            "original": build("original", base, 1, package="WP-original",
+                              handoff="work/handoffs/WP-member-015.md"),
+            "fix": build("fix", head, 2, handoff="work/handoffs/WP-member-015.md"),
+            "lane-fix": build("lane-fix", head, 3),
+            "recording": build("recording", "b" * 40, 4, branch="wp/recording", package="recording",
+                               handoff="work/handoffs/recording-only.md"),
+        }
+        nodes["gate"] = dict(id="gate", agent="review-2", status="review", deps=list(nodes))
+        report = f"VERDICT: approve\nGATE: fidelity\nPACKAGE: WP-member-015\nHEAD: {head}\nBASE: {base}"
+        return dict(nodes=nodes), report
+
+    def test_matching_head_on_one_branch_uses_latest_ended_dependency(self):
+        g, report = self.branch_alias_graph()
+        self.assertEqual(team.harness_target(g, g["nodes"]["gate"], report)["id"], "lane-fix")
+        g["nodes"]["lane-fix"]["harness"]["ready"]["branch"] = "wp/another"
+        self.assertIsNone(team.harness_target(g, g["nodes"]["gate"], report))
+
+    def test_review_accepts_same_branch_package_and_handoff_aliases(self):
+        for package in ("WP-member-015", "WP-original"):
+            for agent, gate in (("review-2", "fidelity"), ("code-review-2", "quality")):
+                with self.subTest(package=package, gate=gate):
+                    g, report = self.branch_alias_graph()
+                    n = g["nodes"]["gate"]
+                    n["agent"] = agent
+                    report = report.replace("WP-member-015", package).replace("fidelity", gate)
+                    self.assertEqual(team.harness_accept_review(g, n, report, {})[0], "done")
+                    self.assertEqual(g["nodes"]["lane-fix"]["harness"]["verdicts"][gate]["package"], "current")
+
+    def test_review_aliases_keep_gate_decision_and_exact_head_checks(self):
+        for old, new in (("WP-member-015", "recording-only"), ("WP-member-015", "unknown"),
+                         ("GATE: fidelity", "GATE: quality"), ("VERDICT: approve", "VERDICT: maybe"),
+                         ("HEAD: " + "e" * 40, "HEAD: " + "f" * 40)):
+            with self.subTest(replacement=new):
+                g, report = self.branch_alias_graph()
+                self.assertEqual(team.harness_accept_review(g, g["nodes"]["gate"], report.replace(old, new), {})[0],
+                                 "review")
+
 
 class ExpandShaTests(unittest.TestCase):
     """10 Dec: parity-3's READY named a full HEAD with a typo in its tail, so both gates' verdicts could not match."""
