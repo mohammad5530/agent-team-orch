@@ -248,7 +248,7 @@ class UiCheckTests(unittest.TestCase):
         self.assertFalse(kw.get("shell"))
         self.assertEqual(argv[-5:], ["exec", "playwright", "test", "e2e/members.spec.ts", "--grep=Members"])
         self.assertEqual(Path(kw["cwd"]), (self.clone / "apps" / "admin").resolve())
-        self.assertEqual(kw["env"]["CI"], "1")
+        self.assertNotIn("CI", kw["env"])
         self.assertIs(kw["stdin"], subprocess.DEVNULL)
         self.assertNotIn(kw["stdout"], (None, sys.stdout))
 
@@ -258,7 +258,7 @@ class UiCheckTests(unittest.TestCase):
         rec = json.loads(self.record.read_text(encoding="utf-8"))
         self.assertEqual(rec["args"], ["pnpm", "exec", "playwright", "test", "e2e/members.spec.ts"])
         self.assertEqual(Path(rec["cwd"]).resolve(), (self.clone / "apps" / "admin").resolve())
-        self.assertEqual(rec["ci"], "1")
+        self.assertIsNone(rec["ci"])
         self.assertIn("ui_check screenshots: exit code 0", out)
         shot = (self.clone / "apps" / "admin" / "test-results" / "members" / "page.png").resolve()
         self.assertIn(str(shot), out)

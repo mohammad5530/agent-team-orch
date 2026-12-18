@@ -6289,9 +6289,10 @@ def ui_check_config(clone, config):
 
 
 def ui_check_env(clone):
-    """The server's environment, plus CI=1, with the clone's own tools/bin first on PATH when it has one: turbo
-    looks for a pnpm binary on PATH, and the clone keeps its pnpm shim there."""
-    env = dict(os.environ, CI="1")
+    """The server's environment without CI, with the clone's own tools/bin first on PATH when it has one: turbo
+    looks for a pnpm binary on PATH, and the clone keeps its pnpm shim there. CI stays unset: these are local runs, and
+    the project's Playwright configs only use the installed Chromium build (not a fresh download) outside CI."""
+    env = {k: v for k, v in os.environ.items() if k.upper() != "CI"}
     shim = clone / "tools" / "bin"
     if shim.is_dir() and clone.resolve() in shim.resolve().parents:
         key = next((k for k in env if k.upper() == "PATH"), "PATH")

@@ -116,7 +116,7 @@ pnpm exec playwright test` in `apps/admin`, with optional `spec`, a
 clone root, with optional `spec` under `packages/ui`; `check_changed`:
 `corepack pnpm turbo run check --no-daemon --cache-dir=.turbo`;
 `conventions`: `corepack pnpm conventions`). Fixed argv, no shell,
-`CI=1`, the clone's own `tools/bin` first on `PATH` when it exists, one
+`CI` unset (local runs), the clone's own `tools/bin` first on `PATH` when it exists, one
 run per agent, 15-minute limit (process tree killed). It returns the exit
 code, the time, the last 150 lines, the log under the agent's `ui-check/`
 folder and, for `screenshots` and `ui_browser`, the PNG files the run
