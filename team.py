@@ -1618,12 +1618,30 @@ def run_turn(name, files, msgs, answer_receipts=()):
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf,
                                     cwd=a["cwd"], env=env, creationflags=NO_WINDOW,
                                     start_new_session=os.name != "nt")
-            limit = float(a.get("turn_timeout") or project_info().get("turn_timeout") or 0)    # minutes
+            def turn_limit(agent):      # minutes; an agent's own 0 lifts the limit (it used to fall back to the project's)
+                own = agent.get("turn_timeout")
+                return float(own) if own is not None else float(project_info().get("turn_timeout") or 0)
+            limit = turn_limit(a)
+            started = time.monotonic()
 
             def watchdog():             # a turn that hangs must not hold its place in the queue for ever
-                if not turn_over.wait(limit * 60) and proc.poll() is None:
-                    st["status"], st["error"] = "failed", f"the turn was stopped after {limit:g} minutes (turn timeout)"
+                wait = limit
+                while not turn_over.wait(wait * 60) and proc.poll() is None:
+                    # The owner may lift or raise the limit while the turn runs (18 Dec: ui-codex-2 near 120 minutes),
+                    # so read the agent's setting again before stopping the turn.
+                    try:
+                        now = turn_limit(load_agent(name))
+                    except Exception:
+                        now = limit
+                    spent = (time.monotonic() - started) / 60
+                    if now <= 0:
+                        return
+                    if now > spent + 0.5:
+                        wait = now - spent
+                        continue
+                    st["status"], st["error"] = "failed", f"the turn was stopped after {now:g} minutes (turn timeout)"
                     kill_tree(proc.pid)
+                    return
             if limit > 0:
                 threading.Thread(target=watchdog, daemon=True).start()
             proc.stdin.write(payload.encode("utf-8"))
