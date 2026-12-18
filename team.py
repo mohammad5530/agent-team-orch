@@ -6251,11 +6251,14 @@ def ui_check_allowed(name):
 
 
 def ui_check_folder(a):
-    """The agent's own clone: its cwd from agent.json, and only under UI_CHECK_ROOT."""
+    """The agent's own clone: its cwd from agent.json, which must be UI_CHECK_ROOT/<agent name>.
+    The agent folder is writable from the Codex sandbox, so an edited cwd must not reach another agent's clone."""
     root = UI_CHECK_ROOT.resolve()
     clone = Path(a.get("cwd") or "").resolve()
     if clone == root or root not in clone.parents:
         die(f"ui_check runs only in a clone under {root}; {a['name']} works in {clone}")
+    if clone != (root / a["name"]).resolve():
+        die(f"ui_check runs only in the agent's own clone, {root / a['name']}; {a['name']} works in {clone}")
     if not clone.is_dir():
         die(f"no such directory: {clone}")
     return clone

@@ -51,7 +51,8 @@ class UiCheckTests(unittest.TestCase):
         self.cli("project", "add", "sandbox", "--root", str(self.clone))
         team.save_agent(dict(name="ui-1", cwd=str(self.clone), backend="codex", sandbox="workspace-write",
                              turns=0, ui_check=True))
-        team.save_agent(dict(name="plain-1", cwd=str(self.clone), backend="codex", sandbox="workspace-write", turns=0))
+        (self.wt / "plain-1").mkdir()
+        team.save_agent(dict(name="plain-1", cwd=str(self.wt / "plain-1"), backend="codex", sandbox="workspace-write", turns=0))
         self.stub = self.root / "stub.py"
         self.stub.write_text(STUB, encoding="utf-8")
         self.record = self.root / "record.json"
@@ -152,6 +153,14 @@ class UiCheckTests(unittest.TestCase):
             with self.subTest(cwd=cwd), self.assertRaises(team.Fail) as err:
                 self.run_check("conventions", dry_run=True)
             self.assertIn("runs only in a clone under", err.exception.msg)
+        other = self.wt / "ui-2"
+        other.mkdir()
+        a = team.load_agent("ui-1")
+        a["cwd"] = str(other)
+        team.save_agent(a)
+        with self.assertRaises(team.Fail) as err:
+            self.run_check("conventions", dry_run=True)
+        self.assertIn("own clone", err.exception.msg)
 
     # ---- running it
 
