@@ -110,13 +110,17 @@ cannot start Chromium or esbuild (`spawn EPERM`), so an agent marked with
 runs outside the sandbox, in the agent's own clone (its `cwd`, which must
 be under `C:/Projects/_wt/`). Input: `check` (`screenshots`: `corepack
 pnpm exec playwright test` in `apps/admin`, with optional `spec`, a
-`*.spec.ts` path under `apps/admin`, and `grep`, a title filter;
-`check_changed`: `corepack pnpm turbo run check --no-daemon
---cache-dir=.turbo`; `conventions`: `corepack pnpm conventions`). Fixed
-argv, no shell, `CI=1`, one run per agent, 15-minute limit (process tree
-killed). It returns the exit code, the time, the last 150 lines, the log
-under the agent's `ui-check/` folder and, for screenshots, the PNG files
-the run created or changed. Other agents do not see the tool. The lead
+`*.spec.ts` path under `apps/admin`, `grep`, a title filter, and
+`config`, a `playwright.<name>.config.ts` file in `apps/admin`;
+`ui_browser`: `corepack pnpm --filter @gsa/ui run test:browser` at the
+clone root, with optional `spec` under `packages/ui`; `check_changed`:
+`corepack pnpm turbo run check --no-daemon --cache-dir=.turbo`;
+`conventions`: `corepack pnpm conventions`). Fixed argv, no shell,
+`CI=1`, the clone's own `tools/bin` first on `PATH` when it exists, one
+run per agent, 15-minute limit (process tree killed). It returns the exit
+code, the time, the last 150 lines, the log under the agent's `ui-check/`
+folder and, for `screenshots` and `ui_browser`, the PNG files the run
+created or changed. Other agents do not see the tool. The lead
 can run the same check with `team ui-check CHECK --as NAME [--dry-run]`.
 
 Specs are plain OpenSpec files in the project's `openspec/` folder; where

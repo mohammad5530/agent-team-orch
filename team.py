@@ -6239,9 +6239,11 @@ def owner_act(action, a):
 
 UI_CHECK_ROOT = Path("C:/Projects/_wt")       # clones the checks may run in (owner, 17 Dec)
 UI_CHECK_TIMEOUT = 15 * 60                    # seconds; the whole process tree is killed after it
-UI_CHECKS = ("screenshots", "check_changed", "conventions")
+UI_CHECKS = ("screenshots", "check_changed", "conventions", "ui_browser")
 UI_SPEC_RE = re.compile(r"^[A-Za-z0-9_./-]+\.spec\.ts$")
+UI_CONFIG_RE = re.compile(r"^playwright\.[a-z0-9-]+\.config\.ts$")
 UI_GREP_RE = re.compile(r"^[A-Za-z0-9 _.,:()'-]{1,120}$")
+UI_PNG_CHECKS = ("screenshots", "ui_browser")
 UI_PNG_SKIP = {"node_modules", ".git", ".turbo", ".pnpm-store"}
 UI_TAIL_LINES = 150
 
@@ -6264,16 +6266,37 @@ def ui_check_folder(a):
     return clone
 
 
-def ui_check_spec(clone, spec):
-    """A spec file under apps/admin, as the relative path Playwright filters on."""
+def ui_check_spec(clone, spec, under="apps/admin"):
+    """A spec file under one package of the clone, as the relative path Playwright filters on."""
     s = str(spec)
     if not UI_SPEC_RE.fullmatch(s) or ".." in s or s.startswith(("/", "-")):
-        die(f"spec must be a relative path under apps/admin ending in .spec.ts, not {s!r}")
-    admin = (clone / "apps" / "admin").resolve()
-    f = (admin / s).resolve()
-    if admin not in f.parents or not f.is_file():
-        die(f"no spec file {s} under {admin}")
-    return f.relative_to(admin).as_posix()
+        die(f"spec must be a relative path under {under} ending in .spec.ts, not {s!r}")
+    pkg = (clone / under).resolve()
+    f = (pkg / s).resolve()
+    if pkg not in f.parents or not f.is_file():
+        die(f"no spec file {s} under {pkg}")
+    return f.relative_to(pkg).as_posix()
+
+
+def ui_check_config(clone, config):
+    """A Playwright config file directly in apps/admin, such as playwright.notification.config.ts."""
+    c = str(config)
+    if not UI_CONFIG_RE.fullmatch(c):
+        die(f"config must be a file name like playwright.<name>.config.ts, not {c!r}")
+    if not (clone / "apps" / "admin" / c).is_file():
+        die(f"no config file {c} in {clone / 'apps' / 'admin'}")
+    return c
+
+
+def ui_check_env(clone):
+    """The server's environment, plus CI=1, with the clone's own tools/bin first on PATH when it has one: turbo
+    looks for a pnpm binary on PATH, and the clone keeps its pnpm shim there."""
+    env = dict(os.environ, CI="1")
+    shim = clone / "tools" / "bin"
+    if shim.is_dir() and clone.resolve() in shim.resolve().parents:
+        key = next((k for k in env if k.upper() == "PATH"), "PATH")
+        env[key] = str(shim.resolve()) + (os.pathsep + env[key] if env.get(key) else "")
+    return env
 
 
 def corepack_cmd():
@@ -6289,18 +6312,25 @@ def corepack_cmd():
     die("corepack was not found beside node on PATH")
 
 
-def ui_check_command(check, clone, spec=None, grep=None):
+def ui_check_command(check, clone, spec=None, grep=None, config=None):
     """The argv list and the folder for one check."""
     if check not in UI_CHECKS:
         die(f"check must be one of {', '.join(UI_CHECKS)}, not {check!r}")
-    if check != "screenshots" and (spec or grep):
-        die("spec and grep apply to screenshots only")
+    if check != "screenshots" and (grep or config):
+        die("grep and config apply to screenshots only")
+    if check not in ("screenshots", "ui_browser") and spec:
+        die("spec applies to screenshots and ui_browser only")
     pnpm = corepack_cmd() + ["pnpm"]
     if check == "check_changed":
         return pnpm + ["turbo", "run", "check", "--no-daemon", "--cache-dir=.turbo"], clone
     if check == "conventions":
         return pnpm + ["conventions"], clone
+    if check == "ui_browser":         # packages/ui: "storybook build ... && playwright test"; pnpm appends the spec
+        return pnpm + ["--filter", "@gsa/ui", "run", "test:browser"] + (
+            [ui_check_spec(clone, spec, "packages/ui")] if spec else []), clone
     argv = pnpm + ["exec", "playwright", "test"]
+    if config:
+        argv.append(f"--config={ui_check_config(clone, config)}")
     if spec:
         argv.append(ui_check_spec(clone, spec))
     if grep:
@@ -6354,9 +6384,12 @@ def cmd_ui_check(args):
     if not a.get("ui_check"):
         die(f"{name} may not run ui_check (the lead turns it on with: team set {name} --ui-check on)")
     clone = ui_check_folder(a)
-    argv, folder = ui_check_command(args.check, clone, getattr(args, "spec", None), getattr(args, "grep", None))
+    argv, folder = ui_check_command(args.check, clone, getattr(args, "spec", None), getattr(args, "grep", None),
+                                    getattr(args, "config", None))
+    env = ui_check_env(clone)
     if getattr(args, "dry_run", False):
-        print(json.dumps(dict(argv=argv, cwd=str(folder)), indent=2))
+        path = next((v for k, v in env.items() if k.upper() == "PATH"), "")
+        print(json.dumps(dict(argv=argv, cwd=str(folder), path_first=path.split(os.pathsep)[0]), indent=2))
         return
     base = agent_dir(name) / "ui-check"
     lock = base / "run.lock"
@@ -6369,7 +6402,7 @@ def cmd_ui_check(args):
             f.write(f"$ {subprocess.list2cmdline(argv)}\n(in {folder})\n\n".encode("utf-8"))
             f.flush()
             # Output goes to the log, never to this process's stdout: in `team mcp` that is the protocol channel.
-            proc = subprocess.Popen(argv, cwd=str(folder), env=dict(os.environ, CI="1"), stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(argv, cwd=str(folder), env=env, stdin=subprocess.DEVNULL,
                                     stdout=f, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
                                     start_new_session=os.name != "nt")
             try:
@@ -6383,7 +6416,7 @@ def cmd_ui_check(args):
                     proc.kill()
                     code = proc.wait()
         seconds = time.time() - started
-        pngs = changed_pngs(clone, started - 1) if args.check == "screenshots" else []
+        pngs = changed_pngs(clone, started - 1) if args.check in UI_PNG_CHECKS else []
     finally:
         unlink_retry(lock)
     diagnostic("runner", "ui check", agent=name, check=args.check, exit_code=code, seconds=round(seconds, 1),
@@ -6392,7 +6425,7 @@ def cmd_ui_check(args):
     print(f"ui_check {args.check}: exit code {code} after {seconds:.1f}s"
           + (f" (stopped at the {UI_CHECK_TIMEOUT // 60}-minute limit)" if timed_out else ""))
     print(f"full log: {log}")
-    if args.check == "screenshots":
+    if args.check in UI_PNG_CHECKS:
         print(f"PNG files created or changed in {clone} ({len(pngs)}):" if pngs else "no PNG files were created or changed")
         for p in pngs[:200]:
             print(f"  {p}")
@@ -6486,13 +6519,18 @@ def mcp_tools():
         T("team_whoami", "agent", "Your name, role, folder and permissions on this team.", {}, [], lambda a: (cmd_whoami, _ns())),
         # Listed only for agents with "ui_check": true (see cmd_mcp); cmd_ui_check checks it again.
         T("ui_check", "agent", "Run a UI check in your own clone, outside your sandbox, where Chromium and esbuild can start. "
-          "screenshots: `pnpm exec playwright test` in apps/admin; check_changed: `pnpm turbo run check`; conventions: "
-          "`pnpm conventions`. Takes up to 15 minutes, one at a time. Returns the exit code, the time, the last 150 lines, "
-          "the full log's path and, for screenshots, the PNG files the run created or changed (open them to look).",
+          "screenshots: `pnpm exec playwright test` in apps/admin; ui_browser: `pnpm --filter @gsa/ui run test:browser` "
+          "(Storybook build, then Playwright in packages/ui); check_changed: `pnpm turbo run check`; conventions: "
+          "`pnpm conventions`. The clone's tools/bin comes first on PATH. Takes up to 15 minutes, one at a time. Returns "
+          "the exit code, the time, the last 150 lines, the full log's path and, for screenshots and ui_browser, the PNG "
+          "files the run created or changed (open them to look).",
           dict(check=S("Which check.", enum=list(UI_CHECKS)),
-               spec=S("screenshots only: one spec file, relative to apps/admin, such as e2e/members.spec.ts."),
-               grep=S("screenshots only: run tests whose title matches this (letters, digits, spaces, _ . , : ( ) ' -).")),
-          ["check"], lambda a: (cmd_ui_check, _ns(check=a["check"], spec=a.get("spec"), grep=a.get("grep")))),
+               spec=S("screenshots and ui_browser: one spec file, relative to apps/admin (screenshots) or packages/ui "
+                      "(ui_browser), such as e2e/members.spec.ts."),
+               grep=S("screenshots only: run tests whose title matches this (letters, digits, spaces, _ . , : ( ) ' -)."),
+               config=S("screenshots only: a Playwright config file in apps/admin, such as playwright.notification.config.ts.")),
+          ["check"], lambda a: (cmd_ui_check, _ns(check=a["check"], spec=a.get("spec"), grep=a.get("grep"),
+                                                  config=a.get("config")))),
         T("team_agents", "both", "Who is on the team: name, state and role.", {}, [], lambda a: (cmd_agents, _ns())),
         # ---- specs
         T("spec_list", "both", "The OpenSpec board: every change by stage (backlog, in progress, in review, in QA, done) "
@@ -8006,8 +8044,9 @@ def cli_parser():
     s.set_defaults(fn=cmd_whoami)
     s = sub.add_parser("ui-check", help="run a fixed UI check in an agent's clone (agents use the ui_check MCP tool)")
     s.add_argument("check", choices=UI_CHECKS)
-    s.add_argument("--spec", help="screenshots: a spec file relative to apps/admin")
+    s.add_argument("--spec", help="screenshots or ui_browser: a spec file relative to apps/admin or packages/ui")
     s.add_argument("--grep", help="screenshots: a test title filter")
+    s.add_argument("--config", help="screenshots: a Playwright config file in apps/admin")
     s.add_argument("--as", dest="as_agent")
     s.add_argument("--dry-run", action="store_true", help="print the command and folder without running it")
     s.set_defaults(fn=cmd_ui_check)

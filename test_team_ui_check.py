@@ -16,7 +16,8 @@ import team
 STUB = r'''
 import json, os, sys, pathlib
 args = sys.argv[1:]
-pathlib.Path(os.environ["UI_STUB_RECORD"]).write_text(json.dumps(dict(args=args, cwd=os.getcwd(), ci=os.environ.get("CI"))))
+pathlib.Path(os.environ["UI_STUB_RECORD"]).write_text(json.dumps(dict(args=args, cwd=os.getcwd(), ci=os.environ.get("CI"),
+                                                                   path=os.environ.get("PATH", ""))))
 shot = pathlib.Path(os.getcwd()) / "test-results" / "members" / "page.png"
 shot.parent.mkdir(parents=True, exist_ok=True)
 shot.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -39,6 +40,10 @@ class UiCheckTests(unittest.TestCase):
         self.spec_dir = self.clone / "apps" / "admin" / "e2e"
         self.spec_dir.mkdir(parents=True)
         (self.spec_dir / "members.spec.ts").write_text("// fixture\n", encoding="utf-8")
+        (self.clone / "apps" / "admin" / "playwright.notification.config.ts").write_text("// fixture\n", encoding="utf-8")
+        self.ui_spec_dir = self.clone / "packages" / "ui" / "browser"
+        self.ui_spec_dir.mkdir(parents=True)
+        (self.ui_spec_dir / "button.spec.ts").write_text("// fixture\n", encoding="utf-8")
         (self.clone / "keep.png").write_bytes(b"old")
         os.utime(self.clone / "keep.png", (1_000_000, 1_000_000))
         self.env = dict(os.environ, AGENT_TEAM_HOME=str(home), TEAM_PROJECT="sandbox")
@@ -95,8 +100,9 @@ class UiCheckTests(unittest.TestCase):
         tool = next(t for t in listed["tools"] if t["name"] == "ui_check")
         schema = tool["inputSchema"]
         self.assertEqual(schema["required"], ["check"])
-        self.assertEqual(set(schema["properties"]), {"check", "spec", "grep"})
-        self.assertEqual(schema["properties"]["check"]["enum"], ["screenshots", "check_changed", "conventions"])
+        self.assertEqual(set(schema["properties"]), {"check", "spec", "grep", "config"})
+        self.assertEqual(schema["properties"]["check"]["enum"],
+                         ["screenshots", "check_changed", "conventions", "ui_browser"])
         lead, = json.loads("[" + self.cli("mcp", input=json.dumps(dict(jsonrpc="2.0", id=1, method="tools/list")) + "\n")
                            .strip() + "]")
         self.assertNotIn("ui_check", [t["name"] for t in lead["result"]["tools"]])
@@ -138,6 +144,65 @@ class UiCheckTests(unittest.TestCase):
             team.ui_check_command("conventions", self.clone, spec="e2e/members.spec.ts")
         with self.assertRaises(team.Fail):
             team.ui_check_command("rm -rf", self.clone)
+
+    def test_ui_browser_runs_the_ui_package_script_with_a_spec_under_packages_ui(self):
+        argv, folder = team.ui_check_command("ui_browser", self.clone)
+        self.assertEqual(argv[-5:], ["pnpm", "--filter", "@gsa/ui", "run", "test:browser"])
+        self.assertEqual(folder, self.clone)
+        argv, _ = team.ui_check_command("ui_browser", self.clone, spec="browser/button.spec.ts")
+        self.assertEqual(argv[-6:], ["pnpm", "--filter", "@gsa/ui", "run", "test:browser", "browser/button.spec.ts"])
+        for bad in ("e2e/members.spec.ts", "../../apps/admin/e2e/members.spec.ts", "/browser/button.spec.ts",
+                    "browser/button.ts", "--config=x.spec.ts"):
+            with self.subTest(spec=bad), self.assertRaises(team.Fail):
+                team.ui_check_command("ui_browser", self.clone, spec=bad)
+        for extra in (dict(grep="Button"), dict(config="playwright.notification.config.ts")):
+            with self.subTest(extra=extra), self.assertRaises(team.Fail):
+                team.ui_check_command("ui_browser", self.clone, **extra)
+        with self.assertRaises(team.Fail):        # admin specs are not ui specs
+            team.ui_check_spec(self.clone, "e2e/members.spec.ts", "packages/ui")
+
+    def test_ui_browser_returns_new_pngs(self):
+        with _Stub(self):
+            out = self.run_check("ui_browser", spec="browser/button.spec.ts")
+        rec = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(rec["args"], ["pnpm", "--filter", "@gsa/ui", "run", "test:browser", "browser/button.spec.ts"])
+        self.assertEqual(Path(rec["cwd"]).resolve(), self.clone.resolve())
+        self.assertIn(str((self.clone / "test-results" / "members" / "page.png").resolve()), out)
+        self.assertNotIn("keep.png", out)
+
+    def test_screenshots_config(self):
+        argv, _ = team.ui_check_command("screenshots", self.clone, spec="e2e/members.spec.ts",
+                                        config="playwright.notification.config.ts")
+        self.assertEqual(argv[-5:], ["exec", "playwright", "test", "--config=playwright.notification.config.ts",
+                                     "e2e/members.spec.ts"])
+        for bad in ("playwright.config.ts", "playwright.missing.config.ts", "../playwright.notification.config.ts",
+                    "e2e/playwright.notification.config.ts", "playwright.Notification.config.ts",
+                    "playwright.notification.config.js", "--config=playwright.notification.config.ts",
+                    str(self.clone / "apps" / "admin" / "playwright.notification.config.ts")):
+            with self.subTest(config=bad), self.assertRaises(team.Fail):
+                team.ui_check_command("screenshots", self.clone, config=bad)
+        for check in ("conventions", "check_changed"):
+            with self.subTest(check=check), self.assertRaises(team.Fail):
+                team.ui_check_command(check, self.clone, config="playwright.notification.config.ts")
+        out = json.loads(self.run_check("screenshots", config="playwright.notification.config.ts", dry_run=True))
+        self.assertEqual(out["argv"][-1], "--config=playwright.notification.config.ts")
+
+    def test_clone_tools_bin_comes_first_on_path(self):
+        with _Stub(self):
+            self.run_check("check_changed")
+        first = json.loads(self.record.read_text(encoding="utf-8"))["path"].split(os.pathsep)[0]
+        self.assertNotEqual(Path(first or ".").resolve(), (self.clone / "tools" / "bin").resolve())
+        shim = self.clone / "tools" / "bin"
+        shim.mkdir(parents=True)
+        with _Stub(self):
+            self.run_check("check_changed")
+        path = json.loads(self.record.read_text(encoding="utf-8"))["path"].split(os.pathsep)
+        self.assertEqual(Path(path[0]), shim.resolve())
+        self.assertIn(os.environ["PATH"].split(os.pathsep)[0], path[1:])
+        out = json.loads(self.run_check("conventions", dry_run=True))
+        self.assertEqual(Path(out["path_first"]), shim.resolve())
+        env = team.ui_check_env(self.wt / "plain-1")         # another folder: its own tools/bin only, none here
+        self.assertNotIn(str(shim.resolve()), next(v for k, v in env.items() if k.upper() == "PATH"))
 
     def test_folder_is_the_agents_cwd_and_must_be_under_the_clone_root(self):
         out = json.loads(self.run_check("screenshots", spec="e2e/members.spec.ts", dry_run=True))

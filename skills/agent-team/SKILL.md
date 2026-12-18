@@ -531,9 +531,10 @@ with you and the owner's word.
   look for the answer in a later team result.
 - **UI builders on Codex** cannot start Chromium or esbuild inside Codex's
   Windows sandbox. `team set NAME --ui-check on` gives such an agent the
-  `ui_check` tool (`check`: `screenshots` with optional `spec` and `grep`,
-  `check_changed`, `conventions`), run outside the sandbox in its own
-  clone under `C:/Projects/_wt/`; it returns the output tail, the log and
+  `ui_check` tool (`check`: `screenshots` with optional `spec`, `grep` and
+  `config`, `ui_browser` with optional `spec`, `check_changed`,
+  `conventions`), run outside the sandbox in its own clone,
+  `C:/Projects/_wt/<agent name>`; it returns the output tail, the log and
   the new screenshots. `team ui-check CHECK --as NAME --dry-run` shows the
   command it would run.
 
