@@ -1139,6 +1139,10 @@ def codex_cmd(a, last_path, images=()):
     cfg = [
         "-c", f'model_reasoning_effort="{a.get("effort") or "medium"}"',
         "-c", 'model_reasoning_summary="detailed"',
+        # codex exec cannot answer approval prompts; a thread whose saved reviewer is a human (seen 13 Dec after a
+        # restart, codex-cli 0.174) failed every turn with "configured to ask a human for approval". The sandbox
+        # below still bounds what the agent can do.
+        "-c", 'approval_policy="never"',
         "-c", f'sandbox_mode="{a["sandbox"]}"',
         "-c", "sandbox_workspace_write.writable_roots=[" + ",".join(f"'{r}'" for r in roots) + "]",
         "-c", "sandbox_workspace_write.network_access=" + ("true" if a.get("network") else "false"),
@@ -2544,10 +2548,51 @@ def agent_events(name, *, paths=None, start=None, end=None):
 TOOL_PATH_RE = re.compile(r'"(?:Path|path|file_path|filePath|AbsolutePath|absolute_path|TargetFile|image_path|imagePath)"\s*:\s*"((?:[^"\\]|\\.)+)"')
 
 
+UI_CHECK_SHOTS = 24                  # screenshots one ui_check run shows in the chat
+
+
+def ui_check_images(output):
+    """Screenshots a ui_check run made (owner 18 Dec: "make sure the screenshots that are taken by the UI agents ... are
+    displayed in the chat too"). ui_check lists every PNG it created or changed under "PNG files created or changed in
+    <clone>"; show those that still exist, failed runs included (a failing screenshot is the one worth seeing)."""
+    text = str(output or "")
+    try:
+        doc = json.loads(text)
+        if isinstance(doc, dict) and isinstance(doc.get("content"), list):
+            text = "\n".join(str(c.get("text") or "") for c in doc["content"] if isinstance(c, dict))
+    except (ValueError, TypeError):
+        # the chat keeps a shortened copy of the output, so it is often cut-off JSON: read the text part as a string
+        m = re.search(r'"text":\s*"((?:[^"\\]|\\.)*)', text)
+        if m:
+            text = re.sub(r"\\(.)", lambda x: {"n": "\n", "t": "\t"}.get(x.group(1), x.group(1)), m.group(1))
+    out, listing = [], False
+    for line in text.splitlines():
+        if line.startswith("PNG files created or changed in "):
+            listing = True
+            continue
+        if not listing:
+            continue
+        if not line.startswith("  ") or line.strip().startswith("..."):
+            break
+        try:
+            q = Path(line.strip()).resolve()
+        except OSError:
+            continue
+        if q.suffix.lower() in IMAGE_EXT and q.is_file() and str(q) not in out:
+            out.append(str(q))
+        if len(out) >= UI_CHECK_SHOTS:
+            break
+    return out
+
+
 def tool_images(e):
     """Pictures a tool call opened: an image file named in its arguments (Read, read_file, view_image ...).
     The agent looked at them, wherever they are, so the chat shows them too."""
-    if e.get("kind") != "tool" or e.get("state") == "failed":
+    if e.get("kind") != "tool":
+        return []
+    if str(e.get("name") or "").split(".")[-1] == "ui_check":
+        return ui_check_images(e.get("output"))
+    if e.get("state") == "failed":
         return []
     out = []
     for m in TOOL_PATH_RE.finditer(e.get("args") or ""):

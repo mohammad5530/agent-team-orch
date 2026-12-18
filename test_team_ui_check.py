@@ -339,5 +339,29 @@ class _Stub:
         return self.scope.__exit__(*exc)
 
 
+class UiCheckChatPictures(unittest.TestCase):
+    """Owner 18 Dec: the screenshots a ui_check run takes are shown in the agent's chat."""
+
+    def test_listed_pngs_become_chat_pictures(self):
+        with tempfile.TemporaryDirectory() as d:
+            shots = [Path(d) / "dark.png", Path(d) / "default.png"]
+            for p in shots:
+                p.write_bytes(b"\x89PNG")
+            text = ("ui_check ui_browser: exit code 1 after 9.0s\nfull log: x.log\n"
+                    f"PNG files created or changed in {d} (3):\n"
+                    + "".join(f"  {p}\n" for p in shots) + f"  {Path(d) / 'gone.png'}\n--- last 2 of 2 lines ---\nboom")
+            full = json.dumps({"content": [{"type": "text", "text": text}]})
+            for output in (full, full[:len(full) - 30] + "\n… (+99 characters)"):   # whole, and the chat's cut-off copy
+                for state in ("done", "failed"):
+                    e = dict(kind="tool", name="team.ui_check", args='{"check": "ui_browser"}', state=state, output=output)
+                    self.assertEqual(team.tool_images(e), [str(p.resolve()) for p in shots])
+
+    def test_other_checks_and_tools_unchanged(self):
+        e = dict(kind="tool", name="team.ui_check", args="{}", state="done",
+                 output=json.dumps({"content": [{"type": "text", "text": "ui_check check_changed: exit code 0"}]}))
+        self.assertEqual(team.tool_images(e), [])
+        self.assertEqual(team.tool_images(dict(kind="tool", name="shell", args="{}", state="failed", output="")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
