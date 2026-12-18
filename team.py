@@ -4414,6 +4414,10 @@ def reserve_graph_tasks(gid, only):
         if only:
             ready = [(g, n) for g, n in ready if g["id"] == gid and n["id"] == only]
 
+        # Started work first (18 Dec): a task an agent already worked on and that came back to it (a turn timeout, a
+        # stopped turn, a fix round) is briefed before a fresh task for the same agent. Its work is often still
+        # uncommitted in the agent's clone, and a fresh task there switches branches over it.
+        ready.sort(key=lambda gn: 0 if gn[1].get("attempts") else 1)
         todo, changed = [], {}
         for g, n in ready:
             who = n["agent"]
