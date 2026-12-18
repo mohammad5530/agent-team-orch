@@ -529,6 +529,13 @@ with you and the owner's word.
   Use `team_ask` with `wait_seconds` (up to 120), or `team ask --wait 120`,
   when the rest of the turn depends on the answer. Otherwise carry on and
   look for the answer in a later team result.
+- **UI builders on Codex** cannot start Chromium or esbuild inside Codex's
+  Windows sandbox. `team set NAME --ui-check on` gives such an agent the
+  `ui_check` tool (`check`: `screenshots` with optional `spec` and `grep`,
+  `check_changed`, `conventions`), run outside the sandbox in its own
+  clone under `C:/Projects/_wt/`; it returns the output tail, the log and
+  the new screenshots. `team ui-check CHECK --as NAME --dry-run` shows the
+  command it would run.
 
 ## Running a large team
 

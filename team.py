@@ -1167,6 +1167,8 @@ def codex_cmd(a, last_path, images=()):
                 # codex exec runs with approval "never": without this, every team tool call is refused
                 # as "approval required" (seen with codex-cli 0.172).
                 "-c", 'mcp_servers.team.default_tools_approval_mode="approve"']
+        if a.get("ui_check"):        # Codex gives an MCP tool call 60 seconds unless told; ui_check may take 15 minutes
+            cfg += ["-c", f"mcp_servers.team.tool_timeout_sec={UI_CHECK_TIMEOUT + 60}"]
     common = ["--json", "--skip-git-repo-check", "-o", str(last_path)]
     if a.get("model"):
         common += ["-m", a["model"]]
@@ -2748,6 +2750,13 @@ def cmd_set(args):
         a["cwd"] = str(p)
     if getattr(args, "network", None):
         a["network"] = args.network == "on"
+    if getattr(args, "ui_check", None):
+        # The ui_check MCP tool: fixed UI checks in the agent's own clone, outside its sandbox (cmd_ui_check).
+        if args.ui_check == "on":
+            ui_check_folder(a)
+            a["ui_check"] = True
+        else:
+            a.pop("ui_check", None)
     if getattr(args, "no_read_dirs", False):
         a.pop("read_dirs", None)
     for d in getattr(args, "read_dir", None) or []:
@@ -2784,7 +2793,7 @@ def cmd_set(args):
             dict(ts=time.time(), model_from=was[0], model_to=now[0], effort_from=was[1], effort_to=now[1]))
     save_agent(a)
     print(json.dumps({k: a.get(k) for k in ("name", "role", "group", "backend", "model", "effort", "sandbox",
-                                           "network", "cwd", "turn_timeout", "read_dirs", "mcp", "mcp_tools")},
+                                           "network", "cwd", "turn_timeout", "read_dirs", "mcp", "mcp_tools", "ui_check")},
                      indent=2))
     if active_turn(args.name):
         print("(a turn is running: the change applies from the next turn)")
@@ -6221,6 +6230,177 @@ def owner_act(action, a):
     die(f"unknown action {action!r}")
 
 
+# --------------------------------------------------------------- ui checks
+# Codex runs its agents in its Windows "unelevated" sandbox, where starting Chromium (Playwright) or esbuild (tsx) fails
+# with spawn EPERM, so UI builders asked the lead for every screenshot (gsa, 17 Dec). The MCP server runs outside that
+# sandbox; an agent the lead marks with `team set NAME --ui-check on` gets one tool, ui_check, that runs one of three
+# fixed commands in the agent's own clone. Nothing from the call becomes a command: the check is an enum, a spec path
+# and a title filter are validated and passed as single argv elements, and the folder is always the agent's own cwd.
+
+UI_CHECK_ROOT = Path("C:/Projects/_wt")       # clones the checks may run in (owner, 17 Dec)
+UI_CHECK_TIMEOUT = 15 * 60                    # seconds; the whole process tree is killed after it
+UI_CHECKS = ("screenshots", "check_changed", "conventions")
+UI_SPEC_RE = re.compile(r"^[A-Za-z0-9_./-]+\.spec\.ts$")
+UI_GREP_RE = re.compile(r"^[A-Za-z0-9 _.,:()'-]{1,120}$")
+UI_PNG_SKIP = {"node_modules", ".git", ".turbo", ".pnpm-store"}
+UI_TAIL_LINES = 150
+
+
+def ui_check_allowed(name):
+    return bool((read_json(agent_dir(name) / "agent.json") or {}).get("ui_check"))
+
+
+def ui_check_folder(a):
+    """The agent's own clone: its cwd from agent.json, and only under UI_CHECK_ROOT."""
+    root = UI_CHECK_ROOT.resolve()
+    clone = Path(a.get("cwd") or "").resolve()
+    if clone == root or root not in clone.parents:
+        die(f"ui_check runs only in a clone under {root}; {a['name']} works in {clone}")
+    if not clone.is_dir():
+        die(f"no such directory: {clone}")
+    return clone
+
+
+def ui_check_spec(clone, spec):
+    """A spec file under apps/admin, as the relative path Playwright filters on."""
+    s = str(spec)
+    if not UI_SPEC_RE.fullmatch(s) or ".." in s or s.startswith(("/", "-")):
+        die(f"spec must be a relative path under apps/admin ending in .spec.ts, not {s!r}")
+    admin = (clone / "apps" / "admin").resolve()
+    f = (admin / s).resolve()
+    if admin not in f.parents or not f.is_file():
+        die(f"no spec file {s} under {admin}")
+    return f.relative_to(admin).as_posix()
+
+
+def corepack_cmd():
+    """corepack as an argv prefix. On Windows, node runs corepack.js itself: corepack.cmd would pass the arguments
+    through cmd.exe, which reads characters in them."""
+    node = shutil.which("node")
+    if node:
+        js = Path(node).resolve().parent / "node_modules" / "corepack" / "dist" / "corepack.js"
+        if js.is_file():
+            return [node, str(js)]
+    if os.name != "nt" and shutil.which("corepack"):
+        return [shutil.which("corepack")]
+    die("corepack was not found beside node on PATH")
+
+
+def ui_check_command(check, clone, spec=None, grep=None):
+    """The argv list and the folder for one check."""
+    if check not in UI_CHECKS:
+        die(f"check must be one of {', '.join(UI_CHECKS)}, not {check!r}")
+    if check != "screenshots" and (spec or grep):
+        die("spec and grep apply to screenshots only")
+    pnpm = corepack_cmd() + ["pnpm"]
+    if check == "check_changed":
+        return pnpm + ["turbo", "run", "check", "--no-daemon", "--cache-dir=.turbo"], clone
+    if check == "conventions":
+        return pnpm + ["conventions"], clone
+    argv = pnpm + ["exec", "playwright", "test"]
+    if spec:
+        argv.append(ui_check_spec(clone, spec))
+    if grep:
+        if not UI_GREP_RE.fullmatch(str(grep)):
+            die("grep must be 1-120 letters, digits, spaces or _ . , : ( ) ' -")
+        argv.append(f"--grep={grep}")
+    return argv, clone / "apps" / "admin"
+
+
+def ui_check_take_lock(path):
+    """One run per agent: the lock holds the pid of the process running it. False while that process lives."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            holder = read_text(path).split()
+            if holder and holder[0].isdigit() and pid_alive(int(holder[0])):
+                return False
+            try:                     # left behind by a server that died
+                path.unlink()
+            except OSError:
+                return False
+            continue
+        try:
+            os.write(fd, f"{os.getpid()} {time.time():.3f}".encode("ascii"))
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+
+def changed_pngs(clone, since):
+    out = []
+    for d, dirs, files in os.walk(clone):
+        dirs[:] = [x for x in dirs if x not in UI_PNG_SKIP]
+        for f in files:
+            if f.lower().endswith(".png"):
+                p = Path(d) / f
+                try:
+                    if p.stat().st_mtime >= since:
+                        out.append(str(p.resolve()))
+                except OSError:
+                    pass
+    return sorted(out)
+
+
+def cmd_ui_check(args):
+    name = me(args)
+    a = load_agent(name)
+    if not a.get("ui_check"):
+        die(f"{name} may not run ui_check (the lead turns it on with: team set {name} --ui-check on)")
+    clone = ui_check_folder(a)
+    argv, folder = ui_check_command(args.check, clone, getattr(args, "spec", None), getattr(args, "grep", None))
+    if getattr(args, "dry_run", False):
+        print(json.dumps(dict(argv=argv, cwd=str(folder)), indent=2))
+        return
+    base = agent_dir(name) / "ui-check"
+    lock = base / "run.lock"
+    if not ui_check_take_lock(lock):
+        die(f"a ui_check is already running for {name}; wait for it to finish")
+    try:
+        log = base / f"{time.strftime('%Y%m%d-%H%M%S')}-{args.check}.log"
+        started, timed_out = time.time(), False
+        with open(log, "wb") as f:
+            f.write(f"$ {subprocess.list2cmdline(argv)}\n(in {folder})\n\n".encode("utf-8"))
+            f.flush()
+            # Output goes to the log, never to this process's stdout: in `team mcp` that is the protocol channel.
+            proc = subprocess.Popen(argv, cwd=str(folder), env=dict(os.environ, CI="1"), stdin=subprocess.DEVNULL,
+                                    stdout=f, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
+                                    start_new_session=os.name != "nt")
+            try:
+                code = proc.wait(timeout=UI_CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_tree(proc.pid)
+                try:
+                    code = proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    code = proc.wait()
+        seconds = time.time() - started
+        pngs = changed_pngs(clone, started - 1) if args.check == "screenshots" else []
+    finally:
+        unlink_retry(lock)
+    diagnostic("runner", "ui check", agent=name, check=args.check, exit_code=code, seconds=round(seconds, 1),
+               timed_out=timed_out, pngs=len(pngs))
+    lines = read_text(log).splitlines()
+    print(f"ui_check {args.check}: exit code {code} after {seconds:.1f}s"
+          + (f" (stopped at the {UI_CHECK_TIMEOUT // 60}-minute limit)" if timed_out else ""))
+    print(f"full log: {log}")
+    if args.check == "screenshots":
+        print(f"PNG files created or changed in {clone} ({len(pngs)}):" if pngs else "no PNG files were created or changed")
+        for p in pngs[:200]:
+            print(f"  {p}")
+        if len(pngs) > 200:
+            print(f"  ... and {len(pngs) - 200} more")
+    print(f"--- last {min(len(lines), UI_TAIL_LINES)} of {len(lines)} lines ---")
+    print("\n".join(lines[-UI_TAIL_LINES:]))
+    if code != 0:
+        die(f"ui_check {args.check} failed with exit code {code}")
+
+
 # --------------------------------------------------------------------- mcp
 # The same commands as tools, over the Model Context Protocol (stdio, one JSON-RPC message per
 # line). Every agent's CLI is handed this server for its turns; a lead adds it to its own CLI
@@ -6301,6 +6481,15 @@ def mcp_tools():
           dict(to=S("Teammate's name."), text=S("The message.")), ["to", "text"],
           lambda a: (cmd_tell, _ns(to=a["to"], raw=a["text"]))),
         T("team_whoami", "agent", "Your name, role, folder and permissions on this team.", {}, [], lambda a: (cmd_whoami, _ns())),
+        # Listed only for agents with "ui_check": true (see cmd_mcp); cmd_ui_check checks it again.
+        T("ui_check", "agent", "Run a UI check in your own clone, outside your sandbox, where Chromium and esbuild can start. "
+          "screenshots: `pnpm exec playwright test` in apps/admin; check_changed: `pnpm turbo run check`; conventions: "
+          "`pnpm conventions`. Takes up to 15 minutes, one at a time. Returns the exit code, the time, the last 150 lines, "
+          "the full log's path and, for screenshots, the PNG files the run created or changed (open them to look).",
+          dict(check=S("Which check.", enum=list(UI_CHECKS)),
+               spec=S("screenshots only: one spec file, relative to apps/admin, such as e2e/members.spec.ts."),
+               grep=S("screenshots only: run tests whose title matches this (letters, digits, spaces, _ . , : ( ) ' -).")),
+          ["check"], lambda a: (cmd_ui_check, _ns(check=a["check"], spec=a.get("spec"), grep=a.get("grep")))),
         T("team_agents", "both", "Who is on the team: name, state and role.", {}, [], lambda a: (cmd_agents, _ns())),
         # ---- specs
         T("spec_list", "both", "The OpenSpec board: every change by stage (backlog, in progress, in review, in QA, done) "
@@ -6516,6 +6705,14 @@ def cmd_mcp(args):
         return
     role = "agent" if os.environ.get("TEAM_AGENT") else "lead"
     tools = {t["name"]: t for t in mcp_tools() if t["who"] in ("both", role)}
+    if role == "agent":              # ui_check runs commands outside the agent's sandbox: only for agents marked for it
+        try:
+            resolve_project(None)
+            allowed = ui_check_allowed(os.environ["TEAM_AGENT"])
+        except Fail:
+            allowed = False
+        if not allowed:
+            tools.pop("ui_check", None)
     project_prop = {"type": "string", "description": "Project id, when you lead more than one project."}
     wire = sys.stdout
     try:
@@ -7700,6 +7897,8 @@ def cli_parser():
     s.add_argument("--mcp-tool", action="append", metavar="SERVER/TOOL",
                    help="allow only these tools of a server (repeatable), for example gitlab/gitlab_get_commit for read-only use")
     s.add_argument("--no-mcp-tools", action="store_true", help="remove every tool allow-list")
+    s.add_argument("--ui-check", choices=("on", "off"),
+                   help="the ui_check MCP tool: Playwright screenshots and the admin checks in its clone, outside its sandbox")
     s.set_defaults(fn=cmd_set)
     s = sub.add_parser("memory")
     s.add_argument("name")
@@ -7802,6 +8001,13 @@ def cli_parser():
     s = sub.add_parser("whoami")
     s.add_argument("--as", dest="as_agent")
     s.set_defaults(fn=cmd_whoami)
+    s = sub.add_parser("ui-check", help="run a fixed UI check in an agent's clone (agents use the ui_check MCP tool)")
+    s.add_argument("check", choices=UI_CHECKS)
+    s.add_argument("--spec", help="screenshots: a spec file relative to apps/admin")
+    s.add_argument("--grep", help="screenshots: a test title filter")
+    s.add_argument("--as", dest="as_agent")
+    s.add_argument("--dry-run", action="store_true", help="print the command and folder without running it")
+    s.set_defaults(fn=cmd_ui_check)
     s = sub.add_parser("_run")
     s.add_argument("name")
     s.set_defaults(fn=cmd_run)

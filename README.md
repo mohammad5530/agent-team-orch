@@ -104,6 +104,21 @@ Claude Code and Antigravity have no OS sandbox here; the mode maps to
 their permission systems. Every agent is also given this tool's own MCP
 server for its turns.
 
+**`ui_check` (MCP tool, UI builders only).** Codex's Windows sandbox
+cannot start Chromium or esbuild (`spawn EPERM`), so an agent marked with
+`team set NAME --ui-check on` gets one extra tool that the MCP server
+runs outside the sandbox, in the agent's own clone (its `cwd`, which must
+be under `C:/Projects/_wt/`). Input: `check` (`screenshots`: `corepack
+pnpm exec playwright test` in `apps/admin`, with optional `spec`, a
+`*.spec.ts` path under `apps/admin`, and `grep`, a title filter;
+`check_changed`: `corepack pnpm turbo run check --no-daemon
+--cache-dir=.turbo`; `conventions`: `corepack pnpm conventions`). Fixed
+argv, no shell, `CI=1`, one run per agent, 15-minute limit (process tree
+killed). It returns the exit code, the time, the last 150 lines, the log
+under the agent's `ui-check/` folder and, for screenshots, the PNG files
+the run created or changed. Other agents do not see the tool. The lead
+can run the same check with `team ui-check CHECK --as NAME [--dry-run]`.
+
 Specs are plain OpenSpec files in the project's `openspec/` folder; where
 a change is on the board, and the work graphs, are kept with the rest of
 the state. The lead and the agents write through the CLI or the MCP
