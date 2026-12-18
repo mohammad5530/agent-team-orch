@@ -6386,7 +6386,14 @@ def ui_check_command(check, clone, spec=None, grep=None, config=None):
         die("spec applies to screenshots and ui_browser only")
     pnpm = corepack_cmd() + ["pnpm"]
     if check == "check_changed":
-        return pnpm + ["turbo", "run", "check", "--no-daemon", "--cache-dir=.turbo"], clone
+        # Only the packages changed since origin/main and the ones that depend on them (18 Dec: after a merge of main
+        # every package missed the cache and the whole repo ran, 12+ minutes on a loaded laptop). The lane still runs
+        # the full check before a merge.
+        argv = pnpm + ["turbo", "run", "check", "--no-daemon", "--cache-dir=.turbo"]
+        if subprocess.run(["git", "-C", str(clone), "rev-parse", "-q", "--verify", "origin/main^{commit}"],
+                          capture_output=True, creationflags=NO_WINDOW).returncode == 0:
+            argv.append("--filter=...[origin/main]")
+        return argv, clone
     if check == "conventions":
         return pnpm + ["conventions"], clone
     if check == "ui_browser":         # packages/ui: "storybook build ... && playwright test"; pnpm appends the spec
@@ -6584,7 +6591,7 @@ def mcp_tools():
         # Listed only for agents with "ui_check": true (see cmd_mcp); cmd_ui_check checks it again.
         T("ui_check", "agent", "Run a UI check in your own clone, outside your sandbox, where Chromium and esbuild can start. "
           "screenshots: `pnpm exec playwright test` in apps/admin; ui_browser: `pnpm --filter @gsa/ui run test:browser` "
-          "(Storybook build, then Playwright in packages/ui); check_changed: `pnpm turbo run check`; conventions: "
+          "(Storybook build, then Playwright in packages/ui); check_changed: `pnpm turbo run check` on the packages changed since origin/main and their dependents; conventions: "
           "`pnpm conventions`. The clone's tools/bin comes first on PATH. Takes up to 15 minutes, one at a time. Returns "
           "the exit code, the time, the last 150 lines, the full log's path and, for screenshots and ui_browser, the PNG "
           "files the run created or changed (open them to look).",
