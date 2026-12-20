@@ -4561,10 +4561,23 @@ def harness_roots(n, report):
         roots.append(str(root))
         repo = re.search(r"^\W*REPO:\W*(\S+)", report, re.M)
         if repo:
-            name = re.split(r"[\\/]", repo.group(1).strip("`").rstrip("\\/"))[-1]
-            sibling = root.parent / name
-            if name and sibling.is_dir() and sibling != root:
-                roots.append(str(sibling))
+            value = repo.group(1).strip("`").rstrip("\\/")
+            # 20 Dec (gsa): design sessions write a path (REPO: C:\Projects\Gsa.Admin.Next\.claude\worktrees\x) or a
+            # short name (REPO: admin) that is no folder's exact name, so every design READY was refused. Use the path
+            # itself when it exists, then each part of it as a sibling, then a sibling clone whose name contains it.
+            if Path(value).is_absolute() and Path(value).is_dir():
+                roots.append(value)
+            parts = [p for p in reversed(re.split(r"[\\/]", value)) if p]
+            for name in parts:
+                sibling = root.parent / name
+                if sibling.is_dir() and sibling != root and str(sibling) not in roots:
+                    roots.append(str(sibling))
+            if parts and len(parts[0]) >= 3:
+                key = parts[0].lower()
+                for sibling in sorted(root.parent.iterdir()):
+                    if (key in sibling.name.lower() and sibling != root and (sibling / ".git").exists()
+                            and str(sibling) not in roots):
+                        roots.append(str(sibling))
     except Exception:
         pass
     return roots
