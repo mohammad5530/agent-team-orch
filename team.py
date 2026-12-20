@@ -4950,6 +4950,10 @@ def cmd_dag(args):
         return
     if act == "add":
         nid = one()
+        # 19 Dec (lead): "team dag add ID 'long brief' --agent X" stored an empty description and briefed the agent with
+        # only the id; the second word was dropped without a word. Extra words are refused, never ignored.
+        if len(names) > 1:
+            die(f"team dag add takes one task id; got {len(names)} words. Pass the brief with --desc TEXT or --file PATH.")
         desc = Path(args.file).read_text(encoding="utf-8-sig").strip() if args.file else (args.desc or "")
         if args.spec:
             open_change(args.spec)
