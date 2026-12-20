@@ -6338,6 +6338,24 @@ def ui_check_folder(a):
     return clone
 
 
+def ui_check_worktree(clone, name):
+    """A task worktree inside the agent's own clone: <clone>/.worktrees/<name> (gsa ui-codex-1 Q50/Q51, 19 Dec: a builder
+    whose root holds another package's changes works in a nested worktree, and ui_check could only run in the root).
+    One plain folder name, no separators; it must resolve inside <clone>/.worktrees (no junction or link out) and be a
+    git worktree, so it stays the agent's own clone."""
+    if not name:
+        return clone
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
+        die(f"worktree must be one folder name under .worktrees, such as admin-shell-1-1; got {name!r}")
+    base = (clone / ".worktrees").resolve()
+    folder = (clone / ".worktrees" / name).resolve()
+    if folder.parent != base or base.parent != clone:
+        die(f"worktree {name!r} must be a folder directly under {clone / '.worktrees'}")
+    if not folder.is_dir() or not (folder / ".git").is_file():
+        die(f"no git worktree at {folder}; ask the lead to create it")
+    return folder
+
+
 def ui_check_spec(clone, spec, under="apps/admin"):
     """A spec file under one package of the clone, as the relative path Playwright filters on."""
     s = str(spec)
@@ -6463,7 +6481,7 @@ def cmd_ui_check(args):
     a = load_agent(name)
     if not a.get("ui_check"):
         die(f"{name} may not run ui_check (the lead turns it on with: team set {name} --ui-check on)")
-    clone = ui_check_folder(a)
+    clone = ui_check_worktree(ui_check_folder(a), getattr(args, "worktree", None))
     argv, folder = ui_check_command(args.check, clone, getattr(args, "spec", None), getattr(args, "grep", None),
                                     getattr(args, "config", None))
     env = ui_check_env(clone)
@@ -6608,9 +6626,11 @@ def mcp_tools():
                spec=S("screenshots and ui_browser: one spec file, relative to apps/admin (screenshots) or packages/ui "
                       "(ui_browser), such as e2e/members.spec.ts."),
                grep=S("screenshots only: run tests whose title matches this (letters, digits, spaces, _ . , : ( ) ' -)."),
-               config=S("screenshots only: a Playwright config file in apps/admin, such as playwright.notification.config.ts.")),
+               config=S("screenshots only: a Playwright config file in apps/admin, such as playwright.notification.config.ts."),
+               worktree=S("Optional: run in your task worktree <your clone>/.worktrees/<this name> instead of the clone's "
+                          "root, such as admin-shell-1-1. It needs its own installed node_modules.")),
           ["check"], lambda a: (cmd_ui_check, _ns(check=a["check"], spec=a.get("spec"), grep=a.get("grep"),
-                                                  config=a.get("config")))),
+                                                  config=a.get("config"), worktree=a.get("worktree")))),
         T("team_agents", "both", "Who is on the team: name, state and role.", {}, [], lambda a: (cmd_agents, _ns())),
         # ---- specs
         T("spec_list", "both", "The OpenSpec board: every change by stage (backlog, in progress, in review, in QA, done) "
@@ -8127,6 +8147,7 @@ def cli_parser():
     s.add_argument("--spec", help="screenshots or ui_browser: a spec file relative to apps/admin or packages/ui")
     s.add_argument("--grep", help="screenshots: a test title filter")
     s.add_argument("--config", help="screenshots: a Playwright config file in apps/admin")
+    s.add_argument("--worktree", help="run in <clone>/.worktrees/<name> instead of the clone's root")
     s.add_argument("--as", dest="as_agent")
     s.add_argument("--dry-run", action="store_true", help="print the command and folder without running it")
     s.set_defaults(fn=cmd_ui_check)
