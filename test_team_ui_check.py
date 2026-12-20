@@ -95,12 +95,26 @@ class UiCheckTests(unittest.TestCase):
             self.run_check("conventions", name="plain-1")
         self.assertIn("may not run ui_check", err.exception.msg)
 
+    def test_worktree_must_be_a_git_worktree_directly_under_the_clones_worktrees(self):
+        import tempfile, pathlib
+        with tempfile.TemporaryDirectory() as d:
+            clone = pathlib.Path(d).resolve() / "ui-1"
+            (clone / ".worktrees" / "task-1").mkdir(parents=True)
+            (clone / ".worktrees" / "task-1" / ".git").write_text("gitdir: x")
+            (clone / ".worktrees" / "plain").mkdir()
+            self.assertEqual(team.ui_check_worktree(clone, None), clone)
+            self.assertEqual(team.ui_check_worktree(clone, "task-1"), clone / ".worktrees" / "task-1")
+            for bad in ("../ui-2", "..", "a/b", "a\\b", "plain", "missing"):
+                with self.assertRaises(SystemExit, msg=bad):
+                    team.ui_check_worktree(clone, bad)
+
     def test_tool_is_listed_for_a_flagged_agent_without_a_folder_input(self):
         listed, = self.mcp("ui-1", dict(method="tools/list"))
         tool = next(t for t in listed["tools"] if t["name"] == "ui_check")
         schema = tool["inputSchema"]
         self.assertEqual(schema["required"], ["check"])
-        self.assertEqual(set(schema["properties"]), {"check", "spec", "grep", "config"})
+        # "worktree" is one folder name under the agent's own <clone>/.worktrees, checked by ui_check_worktree.
+        self.assertEqual(set(schema["properties"]), {"check", "spec", "grep", "config", "worktree"})
         self.assertEqual(schema["properties"]["check"]["enum"],
                          ["screenshots", "check_changed", "conventions", "ui_browser"])
         lead, = json.loads("[" + self.cli("mcp", input=json.dumps(dict(jsonrpc="2.0", id=1, method="tools/list")) + "\n")
