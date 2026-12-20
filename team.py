@@ -5269,6 +5269,11 @@ def command_breach(a, command):
                 return f"it must not run `{d}`"
             continue
         want = " ".join(d.split()).lower()
+        # 19 Dec (gsa archaeology-5, read-portal-logic-inventory stopped twice): "git merge-base" is a read-only
+        # question about history and contains the text "git merge", so a handoff that recorded a merge-base check was
+        # stopped as a merge. Only that one read-only command is set aside; every other "git merge..." still matches.
+        if want == "git merge" and "git merge-base" in c and want not in c.replace("git merge-base", ""):
+            continue
         # A plain substring gate: `& 'C:\tools\SqlPackage.exe'` has no word boundary before the name, so the program
         # check in denied_outside_search must see it.
         if want and want in c:
