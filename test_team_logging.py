@@ -391,6 +391,33 @@ print(sys.argv[2])
         self.run_stub()
         self.assertEqual(team.load_agent(name)["thread_id"], "T-keep")
 
+    def test_a_named_thread_keeps_one_thread_across_task_ids(self):
+        # A bundle is one task with one thread; a lane fix made for its branch under another id names that thread.
+        name = self.agent["name"]
+        self.graph(dict(id="area-bundle", agent=name), dict(id="lanefix-area-bundle", agent=name),
+                   dict(id="lanefix-other", agent=name), dict(id="blank", agent=name))
+        named = {"area-bundle": "area-bundle", "lanefix-area-bundle": "area-bundle", "blank": "  "}
+        team.graph_edit("main", lambda g: [g["nodes"][k].update(thread=v) for k, v in named.items()])
+        self.assertEqual(team.task_thread_key(dict(graph="main", id="lanefix-area-bundle")), "area-bundle")
+        self.assertEqual(team.task_thread_key(dict(graph="main", id="blank")), "blank")
+        team.save_agent(dict(team.load_agent(name), thread_id="T-bundle", thread_task="area-bundle"))
+        for task in ("area-bundle", "lanefix-area-bundle"):
+            with self.subTest(task=task):
+                self.running(task)
+                team.enqueue(name, "brief", node=dict(graph="main", id=task, attempt=1))
+                self.run_stub()
+                a = team.load_agent(name)
+                self.assertEqual(a["thread_id"], "T-bundle")
+                self.assertEqual(a["thread_task"], "area-bundle")
+                self.assertFalse(a.get("past_threads"))
+        self.running("lanefix-other")                             # no thread named: a new task, a fresh thread
+        team.enqueue(name, "brief", node=dict(graph="main", id="lanefix-other", attempt=1))
+        self.run_stub()
+        a = team.load_agent(name)
+        self.assertEqual(a.get("past_threads"), ["T-bundle"])
+        self.assertIsNone(a.get("thread_id"))
+        self.assertEqual(a["thread_task"], "lanefix-other")
+
     def test_answer_turn_can_finish_a_self_blocked_task(self):
         self.graph(dict(id="reading", agent=self.agent["name"]))
         self.running("reading")
