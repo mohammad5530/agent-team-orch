@@ -943,9 +943,23 @@ def spawn_runner(name, env):
             subprocess.Popen(cmd, start_new_session=True, **kw)
 
 
+def runner_hold(name):
+    """The reason this agent may not be started now, or None. hold-runners.json in the project folder
+    ({"reason": "...", "allow": ["agent"]}) keeps a paused team paused: a message still queues, but starts
+    nobody except the agents listed and those the owner acts on from the dashboard."""
+    hold = read_json(PROJECTS / current_project() / "hold-runners.json")
+    if not hold or acting_as() == "owner" or name in (hold.get("allow") or []):
+        return None
+    return hold.get("reason") or "the team is paused"
+
+
 def start_runner(name):
     """Start the detached process that runs the agent's turns."""
     if runner_pid(name):
+        return
+    if reason := runner_hold(name):
+        diagnostic("runner", "not started: project on hold", agent=name, reason=reason)
+        print(f"{name} is not started, the message waits: {reason}", file=sys.stderr)
         return
     env = dict(os.environ, AGENT_TEAM_HOME=str(HOME), TEAM_PROJECT=current_project())
     env.pop("TEAM_AGENT", None)      # the runner acts for nobody; each turn names its own agent

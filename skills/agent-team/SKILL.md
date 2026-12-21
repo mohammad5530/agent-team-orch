@@ -226,6 +226,10 @@ chat).
   folder, role, group or network the same way. Both apply from the next turn.
 - `team project set ID --backends codex,claude,antigravity` says which
   backends a project may use.
+- **Pausing a team.** Put `hold-runners.json` in the project's state folder
+  (`{"reason": "...", "allow": ["agent"]}`). Messages still queue, but start
+  nobody except the agents in `allow` and those the owner acts on from the
+  dashboard. Turns already running finish. Delete the file to resume.
 - **Memory.** Every `send` and `answer` resumes the same thread. Durable
   facts go in the agent's memory file (`team remember` by the agent,
   `team memory NAME --add "..."` by you), which a new thread is given.
