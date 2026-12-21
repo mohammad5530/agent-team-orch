@@ -1496,8 +1496,10 @@ def deliver_tells(name):
 
 def task_thread_key(node):
     """The thread a graph task belongs to. A fix round shares its task's thread: a node titled "Fix the gate
-    conditions on X" (the lead's send-conditions rounds) belongs to X, and x-r2, x-r3 to x. A message's node is
-    {graph, id, attempt}; a bare id is accepted too."""
+    conditions on X" (the lead's send-conditions rounds) belongs to X, and x-r2, x-r3 to x. A node with a `thread`
+    field belongs to the thread it names: a bundle of several parts is one task with one thread, and a lane fix or a
+    main merge made for the bundle's branch under another id carries thread=<bundle> to stay on it. A message's node
+    is {graph, id, attempt}; a bare id is accepted too."""
     graph = None
     if isinstance(node, dict):
         graph, node = node.get("graph"), node.get("id")
@@ -1509,6 +1511,9 @@ def task_thread_key(node):
                 continue
             n = (g.get("nodes") or {}).get(node)
             if n:
+                named = n.get("thread")
+                if isinstance(named, str) and named.strip():
+                    return named.strip()
                 m = re.match(r"Fix the gate conditions on (\S+)", n.get("title") or "")
                 if m:
                     return task_thread_key(dict(graph=g.get("id"), id=m.group(1))) if m.group(1) != node else node
