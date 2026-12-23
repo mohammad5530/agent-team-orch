@@ -437,7 +437,8 @@ export default function App() {
   const [showRules, setShowRules] = useState(false);
   const [find, setFind] = useState("");
   const pid = route.project;
-  const view = route.view;
+  const page = route.view;
+  const chats = page === "agents" || page === "direct";
 
   /** Go to a project or an agent's chat; the address bar follows, so the link can be copied. */
   const go = (project: string, agent?: string | null) => {
@@ -469,31 +470,35 @@ export default function App() {
   }, [projects, pid]);
 
   const preview = usePoll<TeamState>(pid ? `/api/state?project=${pid}` : null, 60000); // first paint before the stream opens
-  const agentsNow = preview.data?.project.id === pid ? byActivity(preview.data?.agents ?? []) : undefined;
+  const agentsNow = preview.data?.project.id === pid ? byActivity(preview.data?.agents ?? []).filter((a) => !!a.direct === (page === "direct")) : undefined;
   const wanted = route.agent ?? agentsNow?.[0]?.name ?? null;
-  const want = view === "overview" ? "overview" : view === "specs" ? "specs" : view === "graph" ? "graphs" : "";
-  const { team: pushed, detail, live, specs, graphs, overview } = useStream(pid, view === "agents" ? wanted : null, want);
+  const want = page === "overview" ? "overview" : page === "specs" ? "specs" : page === "graph" ? "graphs" : "";
+  const { team: pushed, detail, live, specs, graphs, overview } = useStream(pid, chats ? wanted : null, want);
   const team: TeamState | null = pushed ?? (preview.data?.project.id === pid ? preview.data : null);
-  const agents = useMemo(() => byActivity(team?.agents ?? []), [team]);
+  const everyone = useMemo(() => byActivity(team?.agents ?? []), [team]);
+  // A direct agent's chat has the same kind of address as any other; the tab follows the agent.
+  const view: View = page === "agents" && everyone.some((a) => a.direct && a.name === route.agent) ? "direct" : page;
+  const agents = useMemo(() => everyone.filter((a) => !!a.direct === (view === "direct")), [everyone, view]);
+  const directCount = everyone.filter((a) => a.direct).length;
   const selected = agents.find((a) => a.name === wanted) ?? agents[0];
-  const running = agents.filter((a) => a.state === "running" || a.state === "starting").length;
-  const waiting = agents.reduce((n, a) => n + a.open_questions.length, 0);
+  const running = everyone.filter((a) => a.state === "running" || a.state === "starting").length;
+  const waiting = everyone.reduce((n, a) => n + a.open_questions.length, 0);
   const now = useNow();
   const [sideOpen, setSideOpen] = useLocal("agent-team.side-open", true);
   const [feedOpen, setFeedOpen] = useLocal("agent-team.feed-open", true);
   const scope = useMemo<ChatScope>(
     () => ({
       project: pid ?? "",
-      team: Object.fromEntries(agents.map((a) => [a.name, a.backend])) as Record<string, Backend>,
+      team: Object.fromEntries(everyone.map((a) => [a.name, a.backend])) as Record<string, Backend>,
       onPick: (name) => pid && go(pid, name),
       controls: team?.controls !== false && !!team,
-      agents: agents.map((a) => ({ name: a.name, role: a.role, backend: a.backend, state: a.state })),
+      agents: everyone.map((a) => ({ name: a.name, role: a.role, backend: a.backend, state: a.state })),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pid, team?.controls, agents.map((a) => a.name + a.backend + a.state).join(",")],
+    [pid, team?.controls, everyone.map((a) => a.name + a.backend + a.state).join(",")],
   );
 
-  const pageName = view === "agents" ? selected?.name : view === "overview" ? "Overview" : view === "specs" ? "Specs" : "Work graph";
+  const pageName = view === "agents" || view === "direct" ? selected?.name : view === "overview" ? "Overview" : view === "specs" ? "Specs" : "Work graph";
   useEffect(() => {
     document.title = team ? `${pageName ? `${pageName} · ` : ""}${team.project.name} · Agent Team` : "Agent Team";
   }, [team?.project.name, pageName]);
@@ -513,7 +518,7 @@ export default function App() {
 
   const agentList = (
     <div className="kn-scroll relative h-full overflow-y-auto px-2 pb-2">
-      {agents.length === 0 && team && <Empty size="sm" title="No agents here" description="The lead starts one with: team spawn NAME --role …" />}
+      {agents.length === 0 && team && <Empty size="sm" title={view === "direct" ? "No direct agents" : "No agents here"} description={view === "direct" ? "Agents the lead triggers itself, outside the team. It starts one with: team spawn NAME --direct …" : "The lead starts one with: team spawn NAME --role …"} />}
       {agents.length > 0 && shown.length === 0 && <p className="m-0 px-2 py-3 text-[12.5px] text-muted-foreground">No agent matches “{find}”.</p>}
       {groups.map(([name, list]) => (
         <div key={name || "-"} className="flex flex-col gap-0.5">
@@ -542,8 +547,8 @@ export default function App() {
   const sidebar = (
     <aside className="flex h-full min-h-0 flex-col">
       <div className="flex h-9 flex-none items-center gap-1 pl-4 pr-2">
-        <span className="min-w-0 flex-1 truncate text-[11px] uppercase tracking-wide text-muted-foreground">Agents · {agents.length}</span>
-        {team && pid && scope.controls && <NewAgent project={pid} onMade={(name) => go(pid, name)} backends={team.project.allowed_backends} />}
+        <span className="min-w-0 flex-1 truncate text-[11px] uppercase tracking-wide text-muted-foreground">{view === "direct" ? "Direct agents" : "Agents"} · {agents.length}</span>
+        {team && pid && scope.controls && view !== "direct" && <NewAgent project={pid} onMade={(name) => go(pid, name)} backends={team.project.allowed_backends} />}
         {team && (
           <button type="button" onClick={() => setShowRules(!showRules)} className="cursor-pointer rounded-md px-1.5 py-1 text-[11.5px] text-muted-foreground hover:bg-muted/60 hover:text-foreground">
             {showRules ? "Hide rules" : "Rules"}
@@ -630,16 +635,17 @@ export default function App() {
             size="sm"
             aria-label="Pages of this project"
             value={view}
-            onValueChange={(v) => goView(v as View)}
+            onValueChange={(v) => (v === "agents" && view === "direct" ? go(pid) : goView(v as View))}
             options={[
               { value: "overview", label: "Overview" },
-              { value: "agents", label: `Agents${agents.length ? ` · ${agents.length}` : ""}` },
+              { value: "agents", label: `Agents${everyone.length - directCount ? ` · ${everyone.length - directCount}` : ""}` },
+              { value: "direct", label: `Direct${directCount ? ` · ${directCount}` : ""}` },
               { value: "specs", label: "Specs" },
               { value: "graph", label: "Graph" },
             ]}
           />
         )}
-        {pid && <CopyLink path={view === "agents" ? routeOf(pid) : viewRoute(pid, view, ...route.item)} label="Copy link" />}
+        {pid && <CopyLink path={chats ? routeOf(pid, route.agent ?? selected?.name) : viewRoute(pid, view, ...route.item)} label="Copy link" />}
         <div className="ml-auto flex items-center gap-2 text-[12.5px]">
           {pid && scope.controls && <LeadNote project={pid} />}
           {error ? <Badge tone="danger" dot>server not reachable</Badge> : <Badge tone={live ? "success" : "neutral"} dot>{live ? "Live" : "Connecting"}</Badge>}

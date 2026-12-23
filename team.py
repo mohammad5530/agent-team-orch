@@ -988,14 +988,56 @@ def me(args):
     return name
 
 
+def direct_preamble(a):
+    """The opening of a direct agent's thread: one agent, one bundle, briefed by the lead, no team around it."""
+    memory = read_text(agent_dir(a["name"]) / "memory.md").strip()
+    return f"""You are "{a['name']}", working on {project_info().get('name', current_project())}.
+Role: {a.get('role') or 'builder'}
+Working directory: {a['cwd']}
+
+You work on your own, in one long thread, on one bundle of work from start to finish: read, plan, build,
+test, review your own work, commit, report. The lead is another AI session. It briefs you, answers your
+questions and checks the result. The owner, the person you both work for, can read this chat and may write
+in it; a message marked as coming from the owner is from them directly, and what it says goes.
+
+Before you act, say in a sentence what you are about to do, and say what you found when it matters: the
+owner reads along. Carry on until the bundle is done. Do not stop to ask whether to continue.
+
+{rules_text(a)}
+
+## Talking to the lead
+
+You have the tools of the `team` MCP server; the same commands work in your shell:
+
+  team ask "your question"      A real question you cannot settle from the files. Carry on with other parts
+                                meanwhile; the answer arrives with a later team result or as a message.
+  team note "one line"          A progress note or a blocker. Send one at each finished part: messages that
+                                wait for you are delivered with the result.
+  team remember "a fact"        Saves a fact for a later thread: conventions, places, traps.
+
+## Ending a turn
+
+Your final message is your report. Say what is done, the commit, how you checked it with the results, what
+you did not run or could not verify, and what is left. Plain sentences, no praise of the work.
+
+## Your memory file
+
+{memory or '(empty)'}
+
+## Message from the lead
+"""
+
+
 def preamble(a):
+    if a.get("direct"):
+        return direct_preamble(a)
     name = a["name"]
     proj = project_info()
     memory = read_text(agent_dir(name) / "memory.md").strip()
     rules = rules_text(a)
     shim = TOOL_DIR / ("team.cmd" if os.name == "nt" else "team")
-    mates = "\n".join(f"  {m['name']:<18} {m.get('role') or ''}" for m in all_agents() if m["name"] != name) \
-        or "  (none yet)"
+    mates = "\n".join(f"  {m['name']:<18} {m.get('role') or ''}" for m in all_agents()
+                      if m["name"] != name and not m.get("direct")) or "  (none yet)"
     # Antigravity starts a shell command in the alphabetically first of its folders, which need not
     # be the working directory (the agent's own state folder is one of them, for its MCP tools).
     shell = ""
@@ -1164,7 +1206,8 @@ def codex_cmd(a, last_path, images=()):
     # Token cost: every model call resends the whole thread, and big tool outputs (test logs, diffs, file dumps) made
     # up most of it. A project can cap each output and compact the thread sooner (`team project set
     # --codex-tool-output-tokens N --codex-compact-tokens N`); unset, Codex's own defaults apply.
-    proj = project_info() if PROJECT else {}
+    # A direct agent works alone on a large bundle in one thread, like an interactive session: Codex's own defaults.
+    proj = project_info() if PROJECT and not a.get("direct") else {}
     if int(proj.get("codex_tool_output_tokens") or 0) > 0:
         cfg += ["-c", f"tool_output_token_limit={int(proj['codex_tool_output_tokens'])}"]
     if int(proj.get("codex_compact_tokens") or 0) > 0:
@@ -1915,7 +1958,7 @@ def make_worktree(name, branch=None):
 def create_agent(name, text, backend="codex", role="", cwd=None, model=None, effort=None,
                  sandbox="workspace-write", network=False, add_dirs=(), mcp=(), group="", worktree=None,
                  turn_timeout=None, context=None, images=None, node=None, artifacts=None, rules=None, limits=None,
-                 read_dirs=()):
+                 read_dirs=(), direct=False):
     """Register an agent and give it its first brief. Dies with a message if it cannot."""
     if not NAME_RE.match(name or ""):
         die("agent names are lowercase letters, digits and dashes (max 31)")
@@ -1946,7 +1989,7 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
                            options=dict(backend=backend, role=role, cwd=str(cwd) if cwd else None, model=model, effort=effort,
                                         sandbox=sandbox, network=bool(network), add_dirs=list(add_dirs or []), mcp=list(mcp or []),
                                         group=group, worktree=worktree, turn_timeout=turn_timeout, rules=rules, limits=limits,
-                                        read_dirs=read_dirs)))
+                                        read_dirs=read_dirs, direct=bool(direct))))
     if worktree is not None:
         cwd = make_worktree(name, worktree or None)
     cwd = Path(cwd or proj["root"]).resolve()
@@ -1963,6 +2006,9 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
         a["worktree"] = str(cwd)
     if turn_timeout:
         a["turn_timeout"] = turn_timeout
+    if direct:                       # triggered by the lead alone: own rules, own tab, no time limit per turn
+        a["direct"] = True
+        a.setdefault("turn_timeout", 0)
     if limits:
         a["limits"] = limits
     if read_dirs:
@@ -1989,7 +2035,7 @@ def cmd_spawn(args):
                      effort=args.effort, sandbox=args.sandbox, network=args.network, add_dirs=args.add_dir,
                      mcp=args.mcp, group=args.group, worktree=args.worktree, turn_timeout=args.turn_timeout,
                      context=context, images=images, artifacts=arts, rules=rules, limits=limits,
-                     read_dirs=g("read_dir"))
+                     read_dirs=g("read_dir"), direct=bool(g("direct")))
     extra =(f", {len(context)} context item(s)" if context else "") + (f", {len(images)} image(s)" if images else "") \
         + (f", artifact(s) {', '.join(arts)}" if arts else "")
     print(f"spawned {a['name']} ({a['backend']}, {a['sandbox']}, cwd {a['cwd']}{extra}). Follow with: team wait")
@@ -5228,8 +5274,10 @@ def limits_text(a):
 
 def rules_text(a):
     """Everything an agent is told to keep to: the project's rules, its group's, its own, its limits."""
-    parts = [read_text(rules_path()).strip()]
-    grp = a.get("group") or ""
+    # A direct agent gets rules/direct.md in place of the team's workflow rules (the team's when that file is missing).
+    direct = read_text(group_rules_path("direct")).strip() if a.get("direct") else ""
+    parts = [direct or read_text(rules_path()).strip()]
+    grp = "" if direct else a.get("group") or ""
     extra = read_text(group_rules_path(grp)).strip() if NAME_RE.match(grp) else ""
     if extra:
         parts.append(f"## Rules for the group \"{grp}\"\n\n{extra}")
@@ -7129,6 +7177,7 @@ def api_agent_summary(a):
     return dict(name=name, role=a.get("role"), backend=a.get("backend", "codex"),
                 model=model_label(a), effort=effort_label(a), group=a.get("group") or "",
                 worktree=a.get("worktree"), turn_timeout=a.get("turn_timeout"), quiet=quiet, node=node,
+                direct=bool(a.get("direct")),
                 sandbox=a["sandbox"],
                 network=a.get("network"), cwd=a["cwd"], turns=a.get("turns", 0), state=code,
                 state_label=label, turn_started=t["started"] if t else None, usage=a.get("usage") or {},
@@ -7957,6 +8006,9 @@ def cli_parser():
     s.add_argument("--worktree", nargs="?", const="", metavar="BRANCH",
                    help="give the agent its own git worktree of the project (branch team/NAME unless named)")
     s.add_argument("--turn-timeout", type=float, metavar="MIN", help="stop a turn of this agent after this many minutes")
+    s.add_argument("--direct", action="store_true",
+                   help="an agent only the lead triggers: rules/direct.md in place of the team's rules, one long thread, no turn "
+                        "limit, its own tab on the dashboard")
     s.add_argument("--rules", metavar="FILE", help="rules for this agent alone, on top of the project's and its group's")
     s.add_argument("--rule", action="append", metavar="TEXT", help="one rule for this agent alone (repeatable)")
 

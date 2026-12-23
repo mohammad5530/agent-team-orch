@@ -1,0 +1,86 @@
+"""Direct agents: triggered by the lead alone, with their own rules, no team around them and no turn limit."""
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import team
+
+
+class DirectAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        for name, value in (("HOME", root), ("PROJECTS", root / "projects")):
+            p = mock.patch.object(team, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        folder = team.PROJECTS / "demo"
+        (folder / "rules").mkdir(parents=True)
+        (folder / "agents").mkdir()
+        (folder / "project.json").write_text(json.dumps(dict(
+            id="demo", name="Demo", root=str(root), turn_timeout=60, codex_tool_output_tokens=5000,
+            codex_compact_tokens=160000)), encoding="utf-8")
+        (folder / "rules.md").write_text("TEAM WORKFLOW RULES", encoding="utf-8")
+        old = team.PROJECT, team.AGENTS
+        self.addCleanup(lambda: (setattr(team, "PROJECT", old[0]), setattr(team, "AGENTS", old[1])))
+        team.use_project("demo")
+        for p in (mock.patch.object(team, "start_runner"), mock.patch.dict(os.environ, {"TEAM_CODEX_BIN": "codex"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def spawn(self, name, **kw):
+        return team.create_agent(name, "Hello", **kw)
+
+    def direct_rules(self, text="DIRECT RULES"):
+        team.group_rules_path("direct").write_text(text, encoding="utf-8")
+
+    def test_a_direct_agent_gets_its_own_rules_and_no_team(self):
+        self.direct_rules()
+        self.spawn("builder-1", role="Team builder")
+        text = team.preamble(self.spawn("codex-1", direct=True))
+        self.assertIn("DIRECT RULES", text)
+        self.assertNotIn("TEAM WORKFLOW RULES", text)
+        self.assertNotIn("builder-1", text)
+
+    def test_without_direct_rules_the_projects_rules_still_hold(self):
+        self.assertIn("TEAM WORKFLOW RULES", team.preamble(self.spawn("codex-1", direct=True)))
+
+    def test_team_agents_are_unchanged_and_do_not_see_a_direct_agent(self):
+        self.direct_rules()
+        self.spawn("codex-1", direct=True)
+        a = self.spawn("builder-1")
+        self.assertNotIn("direct", a)
+        self.assertNotIn("turn_timeout", a)
+        text = team.preamble(a)
+        self.assertIn("TEAM WORKFLOW RULES", text)
+        self.assertNotIn("codex-1", text)
+
+    def test_limits_stay_and_the_projects_token_caps_do_not_apply(self):
+        self.direct_rules()
+        a = self.spawn("codex-1", direct=True, limits=dict(deny_commands=["git push"]))
+        self.assertEqual(0, a["turn_timeout"])
+        self.assertIn("Never run: `git push`", team.rules_text(a))
+        self.assertNotIn("tool_output_token_limit", " ".join(team.codex_cmd(a, "last.md")))
+        self.assertIn("tool_output_token_limit=5000", " ".join(team.codex_cmd(self.spawn("builder-1"), "last.md")))
+
+    def test_the_dashboard_is_told_which_agents_are_direct(self):
+        self.spawn("codex-1", direct=True)
+        self.spawn("builder-1")
+        self.assertEqual({"codex-1": True, "builder-1": False},
+                         {a["name"]: team.api_agent_summary(a)["direct"] for a in team.all_agents()})
+
+    def test_a_paused_team_holds_a_direct_agent_unless_it_is_allowed(self):
+        hold = team.PROJECTS / "demo" / "hold-runners.json"
+        hold.write_text(json.dumps(dict(reason="paused", allow=[])), encoding="utf-8")
+        self.assertEqual("paused", team.runner_hold("codex-1"))
+        hold.write_text(json.dumps(dict(reason="paused", allow=["codex-1"])), encoding="utf-8")
+        self.assertIsNone(team.runner_hold("codex-1"))
+        self.assertEqual("paused", team.runner_hold("builder-1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

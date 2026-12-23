@@ -87,6 +87,8 @@ export interface AgentSummary {
   queued: number;
   /** A label the lead groups agents by. */
   group?: string;
+  /** Triggered by the lead alone, outside the team: listed on the Direct tab. */
+  direct?: boolean;
   /** Its own git worktree of the project, when the lead gave it one. */
   worktree?: string | null;
   turn_timeout?: number | null;
@@ -610,8 +612,8 @@ export function useNow(active = true): number {
 /** Where the server shows a picture an agent made or was given. */
 export const fileUrl = (project: string, agent: string, path: string) => `/api/file?project=${encodeURIComponent(project)}&agent=${encodeURIComponent(agent)}&path=${encodeURIComponent(path)}`;
 
-export type View = "agents" | "overview" | "specs" | "graph";
-export const VIEWS: View[] = ["overview", "agents", "specs", "graph"];
+export type View = "agents" | "direct" | "overview" | "specs" | "graph";
+export const VIEWS: View[] = ["overview", "agents", "direct", "specs", "graph"];
 
 export interface Route {
   project: string | null;
