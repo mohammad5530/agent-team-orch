@@ -1715,8 +1715,13 @@ def run_turn(name, files, msgs, answer_receipts=()):
     own = Path(os.environ.get("GIT_CONFIG_GLOBAL") or Path.home() / ".gitconfig")
     gitcfg = (f"[include]\n\tpath = {own.as_posix()}\n" if own.is_file() else "") + \
         "[safe]\n" + "".join(f"\tdirectory = {d}\n" for d in safe)
-    atomic_write(adir / "gitconfig", gitcfg)
-    env["GIT_CONFIG_GLOBAL"] = str(adir / "gitconfig")
+    # Outside the agent's own folder, which its sandbox may write: a config it could change (core.hooksPath, a filter)
+    # would run its programs outside the sandbox at a commit that the automatic review let through.
+    cfgfile = current_agents().parent / "gitconfigs" / name
+    cfgfile.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(cfgfile, gitcfg)
+    (adir / "gitconfig").unlink(missing_ok=True)
+    env["GIT_CONFIG_GLOBAL"] = str(cfgfile)
     st = dict(status="ok", error="", usage={}, last="", thread_id=a.get("thread_id"))
     rc = None
     diagnostic("runner", "turn start", agent=name, pid=os.getpid(), turn=n, backend=backend)
