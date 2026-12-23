@@ -255,6 +255,15 @@ class DirectAgentTests(unittest.TestCase):
         self.assertEqual({"codex-1": True, "builder-1": False},
                          {a["name"]: team.api_agent_summary(a)["direct"] for a in team.all_agents()})
 
+    def test_the_shared_rules_name_the_agent_that_reads_them(self):
+        self.direct_rules("Your database is `own-{agent}`.")
+        team.group_rules_path("auto-review").write_text("Its clone is _wt/{agent}.", encoding="utf-8")
+        for name in ("codex-1", "codex-2"):
+            a = self.spawn(name, direct=True)
+            a["auto_review"] = True
+            self.assertIn(f"`own-{name}`", team.rules_text(a))
+            self.assertIn(f"_wt/{name}.", " ".join(team.codex_cmd(a, Path("last.md"))))
+
     def test_a_paused_team_holds_a_direct_agent_unless_it_is_allowed(self):
         hold = team.PROJECTS / "demo" / "hold-runners.json"
         hold.write_text(json.dumps(dict(reason="paused", allow=[])), encoding="utf-8")

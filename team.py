@@ -1201,6 +1201,11 @@ DIRECT_DOC_MAX_BYTES = 262_144       # Codex stops at 32 KiB of project instruct
 DIRECT_DOC = "AGENTS.override.md"    # Codex reads this file in place of the folder's AGENTS.md
 
 
+def for_agent(text, a):
+    """The rules of direct agents are one file for all of them: {agent} in it stands for the agent's own name."""
+    return text.replace("{agent}", a["name"])
+
+
 def auto_review_policy():
     return read_text(group_rules_path("auto-review")).strip()
 
@@ -1209,7 +1214,7 @@ def review_flags(a):
     """How a command that needs to leave the sandbox is decided: refused, or for an agent the lead marked with `team set
     NAME --auto-review on` judged one by one by Codex's own reviewer, with the lead's limits from rules/auto-review.md
     (owner, 23 Dec: "Yes, allow it"). The sandbox itself stays on. Without the limits file nothing leaves it."""
-    policy = auto_review_policy()
+    policy = for_agent(auto_review_policy(), a)
     if not (a.get("direct") and a.get("auto_review") and policy):
         return ["-c", 'approval_policy="never"']
     return ["-c", 'approval_policy="on-request"', "--approvals-reviewer", "auto-review",
@@ -5438,7 +5443,7 @@ def limits_text(a):
 def rules_text(a):
     """Everything an agent is told to keep to: the project's rules, its group's, its own, its limits."""
     # A direct agent gets rules/direct.md in place of the team's workflow rules (the team's when that file is missing).
-    direct = read_text(group_rules_path("direct")).strip() if a.get("direct") else ""
+    direct = for_agent(read_text(group_rules_path("direct")).strip(), a) if a.get("direct") else ""
     parts = [direct or read_text(rules_path()).strip()]
     grp = "" if direct else a.get("group") or ""
     extra = read_text(group_rules_path(grp)).strip() if NAME_RE.match(grp) else ""
