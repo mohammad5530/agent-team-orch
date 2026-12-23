@@ -255,6 +255,21 @@ class DirectAgentTests(unittest.TestCase):
         self.assertEqual({"codex-1": True, "builder-1": False},
                          {a["name"]: team.api_agent_summary(a)["direct"] for a in team.all_agents()})
 
+    def test_the_script_around_codex_steps_is_not_shown_unless_it_failed(self):
+        def ev(kind, **item):
+            return dict(ts=1, event=dict(type="item." + kind, item=item))
+        recs = [ev("started", id="a", type="tool_call", tool="exec"),
+                ev("started", id="b", type="command_execution", command="git status", status="in_progress"),
+                ev("completed", id="b", type="command_execution", command="git status", exit_code=0),
+                ev("completed", id="a", type="tool_call", tool="exec"),
+                ev("completed", id="c", type="tool_call", tool="wait"),
+                ev("completed", id="d", type="tool_call", tool="exec", error="script error"),
+                ev("completed", id="e", type="tool_call", tool="something_new")]
+        got = team.codex_entries(recs)
+        self.assertEqual(["command", "tool", "tool"], [e["kind"] for e in got])
+        self.assertIn("script error", got[1]["args"])
+        self.assertIn("something_new", got[2]["args"])
+
     def test_the_shared_rules_name_the_agent_that_reads_them(self):
         self.direct_rules("Your database is `own-{agent}`.")
         team.group_rules_path("auto-review").write_text("Its clone is _wt/{agent}.", encoding="utf-8")

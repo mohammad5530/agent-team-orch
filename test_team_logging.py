@@ -418,6 +418,13 @@ print(sys.argv[2])
         self.assertIsNone(a.get("thread_id"))
         self.assertEqual(a["thread_task"], "lanefix-other")
 
+    def test_a_finished_turn_reports_how_long_it_took(self):
+        team.enqueue(self.agent["name"], "Proceed")
+        self.run_stub()
+        took = [ev["seconds"] for _, ev in team.unread_events() if "seconds" in ev]
+        self.assertTrue(took)
+        self.assertTrue(all(0 <= s < 300 for s in took), took)
+
     def test_answer_turn_can_finish_a_self_blocked_task(self):
         self.graph(dict(id="reading", agent=self.agent["name"]))
         self.running("reading")

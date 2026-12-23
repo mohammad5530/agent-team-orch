@@ -1775,7 +1775,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
                 own = agent.get("turn_timeout")
                 return float(own) if own is not None else float(project_info().get("turn_timeout") or 0)
             limit = turn_limit(a)
-            started = time.monotonic()
+            clock = time.monotonic()   # not `started`: that is the turn's wall-clock start, shown and compared with file times
 
             def watchdog():             # a turn that hangs must not hold its place in the queue for ever
                 wait = limit
@@ -1786,7 +1786,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
                         now = turn_limit(load_agent(name))
                     except Exception:
                         now = limit
-                    spent = (time.monotonic() - started) / 60
+                    spent = (time.monotonic() - clock) / 60
                     if now <= 0:
                         return
                     if now > spent + 0.5:
@@ -2386,6 +2386,12 @@ def entry_output(value, limit, mode):
     return {"output": _short(body, 1500), "output_truncated": len(body) > 1500}
 
 
+# Codex runs a model's steps as small scripts: `exec` is the script around them, `wait` waits for one that still runs.
+# What happens inside (commands, edits, MCP calls) comes as events of its own, so the wrapper itself says nothing
+# (owner, 23 Dec: "I keep seeing Called tool_call({"tool": "exec"})"). One that failed is still shown.
+CODEX_WRAPPERS = ("exec", "wait")
+
+
 def codex_entries(recs, output_mode=None):
     out, by_id = [], {}
     for rec in recs:
@@ -2427,6 +2433,8 @@ def codex_entries(recs, output_mode=None):
             # Codex's own notices about its config and about a model switch are not errors.
             if "unrecognized configuration settings" not in msg and "session was recorded with model" not in msg:
                 e = dict(kind="error", text=msg)
+        elif it_t == "tool_call" and it.get("tool") in CODEX_WRAPPERS and not it.get("error") and it.get("status") != "failed":
+            continue
         elif it_t:
             e = dict(kind="tool", name=it_t, args=_short({k: v for k, v in it.items() if k not in ("id", "type")}, 1500),
                      output="", state="done" if done else "running")
