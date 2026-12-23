@@ -640,6 +640,11 @@ def all_agents():
     return out
 
 
+def team_agents():
+    """The agents the team's limits count: all but the direct ones (owner, 23 Dec)."""
+    return [a for a in all_agents() if not a.get("direct")]
+
+
 def load_agent(name):
     a = read_json(agent_dir(name) / "agent.json")
     if not a:
@@ -1453,6 +1458,9 @@ def reserve_turn_locked(name, slot, held=None):
     if held is None:
         held = {}
     held.setdefault("since", time.time())
+    if load_agent(name).get("direct"):      # outside the team: takes no slot of it and waits for none
+        atomic_write(slot, json.dumps(dict(runner=os.getpid(), group="")))
+        return True
     with locked(PROJECTS / current_project() / "turn-slots"):
         p = project_info()
         caps = p.get("group_caps") or {}
@@ -1461,7 +1469,7 @@ def reserve_turn_locked(name, slot, held=None):
         group_cap = caps.get(group)
         groups = []
         waiters = []
-        for a in all_agents():
+        for a in team_agents():
             other = a["name"]
             if other == name:
                 continue
@@ -1681,8 +1689,8 @@ def run_turn(name, files, msgs, answer_receipts=()):
     threading.Thread(target=courier, daemon=True).start()
     try:
         budget = int(project_info().get("token_budget") or 0)
-        if budget:
-            spent = sum((x.get("usage") or {}).get(k, 0) for x in all_agents() for k in ("input_tokens", "output_tokens"))
+        if budget and not a.get("direct"):
+            spent = sum((x.get("usage") or {}).get(k, 0) for x in team_agents() for k in ("input_tokens", "output_tokens"))
             if spent >= budget:
                 raise RuntimeError(f"the project's token budget is used up ({spent:,} of {budget:,} tokens). "
                                    f"Raise it with: team project set {current_project()} --token-budget N")
@@ -2006,7 +2014,8 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
     for d in read_dirs:
         if not Path(d).is_dir():
             die(f"read-only folder does not exist: {d}")
-    why = policy_refusal(sandbox, network, model or (proj.get("default_models") or {}).get(backend), new_agent=True)
+    why = policy_refusal(sandbox, network, model or (proj.get("default_models") or {}).get(backend), new_agent=True,
+                         direct=direct)
     if why:
         refuse_or_ask(why, f"{actor()} wants to start the agent {name} ({backend}, {sandbox}{', with network' if network else ''})",
                       dict(do="spawn", name=name, text=text, context=context, images=images, artifacts=artifacts, node=node,
@@ -5761,8 +5770,9 @@ def policy():
     return read_json(PROJECTS / current_project() / "policy.json", {}) or {}
 
 
-def policy_refusal(sandbox=None, network=False, model=None, new_agent=False):
-    """What the owner's policy does not allow in this, or None. The owner is not bound by it."""
+def policy_refusal(sandbox=None, network=False, model=None, new_agent=False, direct=False):
+    """What the owner's policy does not allow in this, or None. The owner is not bound by it.
+    A direct agent neither counts toward the number of agents nor is held back by it (owner, 23 Dec)."""
     if acting_as() == "owner":
         return None
     p = policy()
@@ -5775,7 +5785,7 @@ def policy_refusal(sandbox=None, network=False, model=None, new_agent=False):
         import fnmatch
         if not any(fnmatch.fnmatch(model, m) for m in p["models"]):
             return f"the model `{model}` (the owner allows: {', '.join(p['models'])})"
-    if new_agent and p.get("max_agents") and len(all_agents()) >= int(p["max_agents"]):
+    if new_agent and not direct and p.get("max_agents") and len(team_agents()) >= int(p["max_agents"]):
         return f"more than {p['max_agents']} agents"
     return None
 

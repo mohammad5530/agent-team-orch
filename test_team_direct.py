@@ -82,6 +82,25 @@ class DirectAgentTests(unittest.TestCase):
         self.assertFalse(team.starts_new_thread(a, "second"))
         self.assertFalse(team.drops_lost_thread(a, lost))
 
+    def test_direct_agents_do_not_count_toward_the_owners_number_of_agents(self):
+        team.atomic_write(team.PROJECTS / "demo" / "policy.json", json.dumps(dict(max_agents=1, max_sandbox="workspace-write")))
+        with mock.patch.object(team, "acting_as", return_value="lead"):
+            self.spawn("codex-1", direct=True)
+            self.spawn("builder-1")
+            self.assertEqual("more than 1 agents", team.policy_refusal(new_agent=True))
+            self.assertIsNone(team.policy_refusal(new_agent=True, direct=True))
+            self.assertIn("danger-full-access", team.policy_refusal(sandbox="danger-full-access", new_agent=True, direct=True))
+
+    def test_direct_agents_take_no_turn_slot_of_the_team(self):
+        project = team.PROJECTS / "demo" / "project.json"
+        project.write_text(json.dumps(dict(json.loads(project.read_text(encoding="utf-8")), max_running=1)), encoding="utf-8")
+        for name in ("codex-1", "codex-2", "builder-1", "builder-2"):
+            self.spawn(name, direct=name.startswith("codex"))
+        slot = lambda n: team.reserve_turn_locked(n, team.agent_dir(n) / "turn.slot")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TEAM_MAX_RUNNING", None)
+            self.assertEqual([True, True, True, False], [slot(n) for n in ("codex-1", "builder-1", "codex-2", "builder-2")])
+
     def test_the_mcp_tools_of_a_new_agent_can_be_narrowed(self):
         a = self.spawn("codex-1", direct=True, mcp=["gitlab"], mcp_tools=["gitlab/get_file"])
         self.assertEqual(["get_file"], team.mcp_tool_names(a, "gitlab"))
