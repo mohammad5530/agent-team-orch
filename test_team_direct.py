@@ -32,6 +32,11 @@ class DirectAgentTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def run_team(self, *argv):
+        import contextlib, io, sys
+        with mock.patch.object(sys, "argv", ["team.py", *argv]), contextlib.redirect_stdout(io.StringIO()):
+            team.main()
+
     def spawn(self, name, **kw):
         return team.create_agent(name, "Hello", **kw)
 
@@ -218,14 +223,24 @@ class DirectAgentTests(unittest.TestCase):
         (repo / "new.cs").write_text("class A;", encoding="utf-8")
         self.assertTrue(ends("I added a file."))
         self.assertFalse(ends("**READY: M9**"))
-        self.assertFalse(ends("BLOCKED: every part needs a decision"))
         (repo / "new.cs").write_text("class AB;", encoding="utf-8")
+        self.assertTrue(ends("BLOCKED: the tests are unfinished"))      # no question asked: only unfinished work
+        (repo / "new.cs").write_text("class ABC;", encoding="utf-8")
         with mock.patch.object(team, "questions", return_value={"Q1": {"text": "Which?"}}):
-            self.assertFalse(ends("I wait for the answer."))
+            self.assertFalse(ends("BLOCKED: every part needs the answer to Q1"))
         self.spawn("builder-1", cwd=str(repo))
         for f in (team.agent_dir("builder-1") / "queue").glob("*.json"):
             f.unlink()
         self.assertFalse(team.send_on("builder-1"))
+
+    def test_the_persistent_mode_is_only_for_a_direct_agent(self):
+        self.spawn("codex-1", direct=True)
+        self.spawn("builder-1")
+        self.run_team("set", "codex-1", "--effort", "persistent")
+        self.assertIn("persistent", team.codex_cmd(team.load_agent("codex-1"), Path("last.md")))
+        with self.assertRaises(SystemExit):
+            self.run_team("set", "builder-1", "--effort", "persistent")
+        self.assertNotEqual(team.load_agent("builder-1").get("effort"), "persistent")
 
     def test_a_team_agent_gets_no_generated_rule_book(self):
         repo = Path(self.tmp.name) / "plain"

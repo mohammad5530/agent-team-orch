@@ -113,6 +113,7 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 BACKENDS = ("codex", "claude", "antigravity")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DIRECT_EFFORTS = EFFORTS + ("persistent",)   # Codex's own mode for long work: only for a direct agent, never a team agent
 DEFAULT_MAX_RUNNING = 3
 QUIET_SECONDS = 120
 # The board a spec change moves across, and what a task in a work graph can be.
@@ -1961,12 +1962,12 @@ def cmd_run(args):
 
 
 DIRECT_IDLE_TURNS = 2                # a direct agent is sent on this often in a row without any change in its files
-DIRECT_DONE = re.compile(r"^[\s*#`>_]*(READY|BLOCKED|SAVED)\b")
+DIRECT_DONE = re.compile(r"^[\s*#`>_]*(READY|SAVED)\b")
 DIRECT_GO_ON = """(Automatic message from the team app.) Your turn ended, but the bundle is not finished: a finished one ends \
 with a report that starts with `READY:`. Go on now: read `.notes/state.md`, `git status`, and do the next step until the \
 part is built, tested and committed; then its PART note and the next part. An unfinished draft or a failing test is no \
-reason to end a turn. Only when nothing in the whole bundle can be done without the lead, end with a report that starts \
-with `BLOCKED:` and says for each part what blocks it."""
+reason to end a turn, and work that is left is not a blocker. You are blocked only when nothing in the whole bundle can be \
+done without an answer: then ask with `team ask` first and end with a report that starts with `BLOCKED:`."""
 
 
 def work_fingerprint(cwd):
@@ -1987,8 +1988,8 @@ def work_fingerprint(cwd):
 
 def send_on(name):
     """A direct agent that ends its turn in the middle of its bundle is sent on by itself, as a person would do with
-    "go on" (owner, 23 Dec: it must be able to do long tasks). Not when it reports READY or BLOCKED, waits for an answer
-    or has a message; and not again when its files stayed the same for DIRECT_IDLE_TURNS such turns."""
+    "go on" (owner, 23 Dec: it must be able to do long tasks). Not when it reports READY, waits for an answer (the word
+    BLOCKED without an open question does not count: its first one listed only unfinished work) or has a message; and not again when its files stayed the same for DIRECT_IDLE_TURNS such turns."""
     a = load_agent(name)
     if not a.get("direct") or any((agent_dir(name) / "queue").glob("*.json")) or not (Path(a["cwd"]) / ".git").exists():
         return False
@@ -3019,6 +3020,8 @@ def cmd_set(args):
             a["ui_check"] = True
         else:
             a.pop("ui_check", None)
+    if getattr(args, "effort", None) == "persistent" and not (a.get("direct") and a.get("backend", "codex") == "codex"):
+        die("persistent effort is for a direct Codex agent")
     if getattr(args, "auto_review", None):
         if args.auto_review == "on":
             if not a.get("direct") or a.get("backend", "codex") != "codex":
@@ -8333,7 +8336,7 @@ def cli_parser():
     s = sub.add_parser("set")
     s.add_argument("name")
     s.add_argument("--model")
-    s.add_argument("--effort", choices=EFFORTS)
+    s.add_argument("--effort", choices=DIRECT_EFFORTS)
     s.add_argument("--sandbox", choices=SANDBOXES)
     s.add_argument("--cwd")
     s.add_argument("--role")
