@@ -1203,8 +1203,8 @@ def codex_cmd(a, last_path, images=()):
         raise RuntimeError("codex is not on PATH (set TEAM_CODEX_BIN)")
     roots = [str(agent_dir(a["name"]))] + list(a.get("add_dirs") or [])
     cfg = [
-        "-c", f'model_reasoning_effort="{a.get("effort") or "medium"}"',
-        "-c", 'model_reasoning_summary="detailed"',
+        # Options of their own since codex-cli 0.180; as -c settings they are deprecated and the summary is ignored on resume.
+        "--effort", a.get("effort") or "medium", "--reasoning-summary", "detailed",
         # codex exec cannot answer approval prompts; a thread whose saved reviewer is a human (seen 13 Dec after a
         # restart, codex-cli 0.174) failed every turn with "configured to ask a human for approval". The sandbox
         # below still bounds what the agent can do.
