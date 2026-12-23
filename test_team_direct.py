@@ -64,7 +64,7 @@ class DirectAgentTests(unittest.TestCase):
         a = self.spawn("codex-1", direct=True, limits=dict(deny_commands=["git push"]))
         self.assertEqual(0, a["turn_timeout"])
         self.assertIn("Never run: `git push`", team.rules_text(a))
-        self.assertNotIn("tool_output_token_limit", " ".join(team.codex_cmd(a, "last.md")))
+        self.assertNotIn("tool_output_token_limit=5000", " ".join(team.codex_cmd(a, "last.md")))
         self.assertIn("tool_output_token_limit=5000", " ".join(team.codex_cmd(self.spawn("builder-1"), "last.md")))
 
     def test_a_direct_agent_compacts_at_300k_in_a_window_that_allows_it(self):
@@ -147,6 +147,35 @@ class DirectAgentTests(unittest.TestCase):
         self.assertIn("trust_level", " ".join(team.codex_cmd(self.spawn("codex-1", direct=True, cwd=str(cwd)), "last.md")))
         self.assertNotIn("trust_level", " ".join(team.codex_cmd(self.spawn("codex-2", direct=True), "last.md")))
         self.assertNotIn("trust_level", " ".join(team.codex_cmd(self.spawn("builder-1", cwd=str(cwd)), "last.md")))
+
+    def test_a_direct_agent_has_the_whole_rule_book_in_view(self):
+        import subprocess
+        self.direct_rules()
+        repo = Path(self.tmp.name) / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "AGENTS.md").write_text("MAP", encoding="utf-8")
+        (repo / "CLAUDE.md").write_text("RULE ONE\n" + "x" * 60000 + "\nLAST RULE", encoding="utf-8")
+        a = self.spawn("codex-1", direct=True, cwd=str(repo))
+        cmd = team.codex_cmd(a, Path("last.md"))
+        team.codex_cmd(a, Path("last.md"))
+        doc = (repo / team.DIRECT_DOC).read_text(encoding="utf-8")
+        for part in ("MAP", "RULE ONE", "LAST RULE", "DIRECT RULES"):
+            self.assertIn(part, doc)
+        self.assertLess(len(doc.encode()), team.DIRECT_DOC_MAX_BYTES)
+        self.assertIn(f"project_doc_max_bytes={team.DIRECT_DOC_MAX_BYTES}", cmd)
+        self.assertIn(f"tool_output_token_limit={team.DIRECT_TOOL_OUTPUT_TOKENS}", cmd)
+        status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout
+        self.assertNotIn(team.DIRECT_DOC, status)
+        self.assertEqual((repo / ".git/info/exclude").read_text(encoding="utf-8").count(team.DIRECT_DOC), 1)
+        team.codex_cmd(self.spawn("builder-1", cwd=str(repo)), Path("last.md"))
+
+    def test_a_team_agent_gets_no_generated_rule_book(self):
+        repo = Path(self.tmp.name) / "plain"
+        repo.mkdir()
+        (repo / "CLAUDE.md").write_text("RULE", encoding="utf-8")
+        team.codex_cmd(self.spawn("builder-1", cwd=str(repo)), Path("last.md"))
+        self.assertFalse((repo / team.DIRECT_DOC).exists())
 
     def test_the_dashboard_is_told_which_agents_are_direct(self):
         self.spawn("codex-1", direct=True)
