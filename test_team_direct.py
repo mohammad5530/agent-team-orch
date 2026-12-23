@@ -67,6 +67,15 @@ class DirectAgentTests(unittest.TestCase):
         self.assertNotIn("tool_output_token_limit", " ".join(team.codex_cmd(a, "last.md")))
         self.assertIn("tool_output_token_limit=5000", " ".join(team.codex_cmd(self.spawn("builder-1"), "last.md")))
 
+    def test_only_a_direct_agent_with_command_rules_gets_a_trusted_folder(self):
+        near = tempfile.TemporaryDirectory(prefix="team-test-", dir=Path(team.__file__).parent)   # a path without a dot
+        self.addCleanup(near.cleanup)
+        cwd = Path(near.name) / "work"
+        (cwd / ".codex" / "rules").mkdir(parents=True)
+        self.assertIn("trust_level", " ".join(team.codex_cmd(self.spawn("codex-1", direct=True, cwd=str(cwd)), "last.md")))
+        self.assertNotIn("trust_level", " ".join(team.codex_cmd(self.spawn("codex-2", direct=True), "last.md")))
+        self.assertNotIn("trust_level", " ".join(team.codex_cmd(self.spawn("builder-1", cwd=str(cwd)), "last.md")))
+
     def test_the_dashboard_is_told_which_agents_are_direct(self):
         self.spawn("codex-1", direct=True)
         self.spawn("builder-1")

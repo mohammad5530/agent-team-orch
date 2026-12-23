@@ -1208,6 +1208,10 @@ def codex_cmd(a, last_path, images=()):
     # --codex-tool-output-tokens N --codex-compact-tokens N`); unset, Codex's own defaults apply.
     # A direct agent works alone on a large bundle in one thread, like an interactive session: Codex's own defaults.
     proj = project_info() if PROJECT and not a.get("direct") else {}
+    # Command rules the lead wrote for a direct agent (<cwd>/.codex/rules/*.rules) may let single commands out of the
+    # sandbox. Codex reads them only in a trusted folder. The agent cannot change them: Codex keeps .codex read-only.
+    if a.get("direct") and "." not in a["cwd"] and (Path(a["cwd"]) / ".codex" / "rules").is_dir():
+        cfg += ["-c", f'projects.{str(Path(a["cwd"])).lower()}.trust_level="trusted"']
     if int(proj.get("codex_tool_output_tokens") or 0) > 0:
         cfg += ["-c", f"tool_output_token_limit={int(proj['codex_tool_output_tokens'])}"]
     if int(proj.get("codex_compact_tokens") or 0) > 0:
