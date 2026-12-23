@@ -170,6 +170,25 @@ class DirectAgentTests(unittest.TestCase):
         self.assertEqual((repo / ".git/info/exclude").read_text(encoding="utf-8").count(team.DIRECT_DOC), 1)
         team.codex_cmd(self.spawn("builder-1", cwd=str(repo)), Path("last.md"))
 
+    def test_commands_leave_the_sandbox_only_with_the_setting_and_the_limits(self):
+        def flags(a):
+            return " ".join(team.codex_cmd(a, Path("last.md")))
+        never = 'approval_policy="never"'
+        a = self.spawn("codex-1", direct=True)
+        self.assertIn(never, flags(a))
+        a["auto_review"] = True
+        self.assertIn(never, flags(a))          # no limits written: nothing leaves the sandbox
+        team.group_rules_path("auto-review").write_text('Refuse "push"\nand QA', encoding="utf-8")
+        text = flags(a)
+        self.assertNotIn(never, text)
+        self.assertIn("--approvals-reviewer auto-review", text)
+        self.assertIn('auto_review.policy="Refuse \\"push\\"\\nand QA"', text)
+        self.assertIn('sandbox_mode="workspace-write"', text)
+        self.assertIn("network_access=false", text)
+        b = self.spawn("builder-1")
+        b["auto_review"] = True
+        self.assertIn(never, flags(b))
+
     def test_a_team_agent_gets_no_generated_rule_book(self):
         repo = Path(self.tmp.name) / "plain"
         repo.mkdir()

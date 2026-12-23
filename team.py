@@ -1200,6 +1200,21 @@ DIRECT_DOC_MAX_BYTES = 262_144       # Codex stops at 32 KiB of project instruct
 DIRECT_DOC = "AGENTS.override.md"    # Codex reads this file in place of the folder's AGENTS.md
 
 
+def auto_review_policy():
+    return read_text(group_rules_path("auto-review")).strip()
+
+
+def review_flags(a):
+    """How a command that needs to leave the sandbox is decided: refused, or for an agent the lead marked with `team set
+    NAME --auto-review on` judged one by one by Codex's own reviewer, with the lead's limits from rules/auto-review.md
+    (owner, 23 Dec: "Yes, allow it"). The sandbox itself stays on. Without the limits file nothing leaves it."""
+    policy = auto_review_policy()
+    if not (a.get("direct") and a.get("auto_review") and policy):
+        return ["-c", 'approval_policy="never"']
+    return ["-c", 'approval_policy="on-request"', "--approvals-reviewer", "auto-review",
+            "-c", "auto_review.policy=" + json.dumps(policy, ensure_ascii=False)]
+
+
 def write_direct_doc(a):
     """Give a direct Codex agent what a Claude session has in view all the time: the repository's CLAUDE.md in full, with
     AGENTS.md and the lead's rules for direct agents. Codex puts AGENTS.override.md into every request, also after a
@@ -1235,7 +1250,7 @@ def codex_cmd(a, last_path, images=()):
         # codex exec cannot answer approval prompts; a thread whose saved reviewer is a human (seen 13 Dec after a
         # restart, codex-cli 0.174) failed every turn with "configured to ask a human for approval". The sandbox
         # below still bounds what the agent can do.
-        "-c", 'approval_policy="never"',
+        *review_flags(a),
         "-c", f'sandbox_mode="{a["sandbox"]}"',
         "-c", "sandbox_workspace_write.writable_roots=[" + ",".join(f"'{r}'" for r in roots) + "]",
         "-c", "sandbox_workspace_write.network_access=" + ("true" if a.get("network") else "false"),
@@ -2954,6 +2969,15 @@ def cmd_set(args):
             a["ui_check"] = True
         else:
             a.pop("ui_check", None)
+    if getattr(args, "auto_review", None):
+        if args.auto_review == "on":
+            if not a.get("direct") or a.get("backend", "codex") != "codex":
+                die("--auto-review is for a direct Codex agent")
+            if not auto_review_policy():
+                die(f"write the reviewer's limits first: {group_rules_path('auto-review')}")
+            a["auto_review"] = True
+        else:
+            a.pop("auto_review", None)
     if getattr(args, "test_db", None):
         # The test_db MCP tool: the agent's own local test database, outside its sandbox (cmd_test_db).
         if args.test_db == "on":
@@ -8277,6 +8301,9 @@ def cli_parser():
     s.add_argument("--no-mcp-tools", action="store_true", help="remove every tool allow-list")
     s.add_argument("--ui-check", choices=("on", "off"),
                    help="the ui_check MCP tool: Playwright screenshots and the admin checks in its clone, outside its sandbox")
+    s.add_argument("--auto-review", choices=("on", "off"),
+                   help="commands that need to leave the sandbox: each judged by Codex's reviewer with rules/auto-review.md "
+                        "(direct Codex agents; off = refused)")
     s.add_argument("--test-db", choices=("on", "off"),
                    help="the test_db MCP tool: its own local test database, made and removed outside its sandbox")
     s.set_defaults(fn=cmd_set)
