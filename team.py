@@ -2971,6 +2971,11 @@ def cmd_stop(args):
     (adir / "stop.flag").write_text(stamp(), encoding="utf-8")
     if t:
         kill_tree(t["pid"])
+        # The runner closes the turn's files first. A message sent before it is gone would find it "running", start none,
+        # and wait for ever (23 Dec: codex-1 stood still after a stop and a send in one line).
+        end = time.time() + 15
+        while runner_pid(args.name) and time.time() < end:
+            time.sleep(0.2)
         print(f"stopped turn {t['turn']} of {args.name}")
     else:
         print(f"{args.name} has no running turn")
