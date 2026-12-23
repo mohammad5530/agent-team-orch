@@ -101,6 +101,30 @@ class DirectAgentTests(unittest.TestCase):
             os.environ.pop("TEAM_MAX_RUNNING", None)
             self.assertEqual([True, True, True, False], [slot(n) for n in ("codex-1", "builder-1", "codex-2", "builder-2")])
 
+    def test_the_test_database_tool_reaches_only_the_agents_own_instance(self):
+        for action in ("create", "reset", "destroy"):
+            self.assertIn("own-codex-1", team.test_db_command("codex-1", action))
+        cmd = team.test_db_command("codex-1", "query", sql="SELECT COUNT(*) FROM Member")
+        self.assertEqual("SELECT COUNT(*) FROM Member", cmd[-1])
+        for bad in (dict(action="qa-query"), dict(action="query", sql="DELETE FROM Member"), dict(action="query"),
+                    dict(action="query", sql="SELECT 1", database="primary --context x"),
+                    dict(action="create", profile="wave1 --id other")):
+            with self.assertRaises(team.Fail):
+                team.test_db_command("codex-1", **bad)
+
+    def test_only_a_marked_agent_may_use_the_test_database_tool(self):
+        a = self.spawn("codex-1", direct=True)
+        with mock.patch.dict(os.environ, {"TEAM_AGENT": "codex-1"}), mock.patch.object(team.subprocess, "run") as run:
+            with self.assertRaises(team.Fail):
+                team.cmd_test_db(team._ns(action="destroy"))
+            run.assert_not_called()
+            a["test_db"] = True
+            team.save_agent(a)
+            run.return_value = mock.Mock(returncode=0, stdout=b"Server=127.0.0.1;Password=abc123;x")
+            with mock.patch("builtins.print") as said:
+                team.cmd_test_db(team._ns(action="create"))
+            self.assertNotIn("abc123", str(said.call_args_list))
+
     def test_the_mcp_tools_of_a_new_agent_can_be_narrowed(self):
         a = self.spawn("codex-1", direct=True, mcp=["gitlab"], mcp_tools=["gitlab/get_file"])
         self.assertEqual(["get_file"], team.mcp_tool_names(a, "gitlab"))

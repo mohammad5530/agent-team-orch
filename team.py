@@ -1245,6 +1245,8 @@ def codex_cmd(a, last_path, images=()):
                 # codex exec runs with approval "never": without this, every team tool call is refused
                 # as "approval required" (seen with codex-cli 0.172).
                 "-c", 'mcp_servers.team.default_tools_approval_mode="approve"']
+        if a.get("test_db") and not a.get("ui_check"):
+            cfg += ["-c", f"mcp_servers.team.tool_timeout_sec={TEST_DB_TIMEOUT + 60}"]
         if a.get("ui_check"):        # Codex gives an MCP tool call 60 seconds unless told; ui_check may take 15 minutes
             cfg += ["-c", f"mcp_servers.team.tool_timeout_sec={UI_CHECK_TIMEOUT + 60}"]
     common = ["--json", "--skip-git-repo-check", "-o", str(last_path)]
@@ -2921,6 +2923,12 @@ def cmd_set(args):
             a["ui_check"] = True
         else:
             a.pop("ui_check", None)
+    if getattr(args, "test_db", None):
+        # The test_db MCP tool: the agent's own local test database, outside its sandbox (cmd_test_db).
+        if args.test_db == "on":
+            a["test_db"] = True
+        else:
+            a.pop("test_db", None)
     if getattr(args, "no_read_dirs", False):
         a.pop("read_dirs", None)
     for d in getattr(args, "read_dir", None) or []:
@@ -6598,6 +6606,55 @@ def changed_pngs(clone, since):
     return sorted(out)
 
 
+# ------------------------------------------------------------------ test_db
+# A Codex sandbox cannot open Docker's pipe. Removing the sandbox for that (parity-4, 4 Dec) gives away far more than
+# Docker, so an agent the lead marks with `team set NAME --test-db on` gets one tool instead (owner, 23 Dec: "allow
+# codex to use docker"): it runs the project's test database tool on the agent's own local instance and nothing else.
+# The database itself listens on a local port, which tests inside the sandbox can reach.
+TEST_DB_ROOT = Path("C:/Projects/Gsa.Core")
+TEST_DB_TOOL = TEST_DB_ROOT / "tools/vodb/src/Vodb.Cli/bin/Release/net10.0/vodb.exe"
+TEST_DB_TIMEOUT = 10 * 60
+TEST_DB_ACTIONS = ("create", "reset", "destroy", "query")
+
+
+def test_db_command(name, action, profile=None, database=None, sql=None):
+    """The fixed command line of one test_db call. The instance is always own-<agent>; nothing else can be named."""
+    if action not in TEST_DB_ACTIONS:
+        die(f"action must be one of {', '.join(TEST_DB_ACTIONS)}, not {action!r}")
+    mine = f"own-{name}"
+    if action == "create":
+        profile = profile or "wave1,member-billing,member-calc-a,redis"
+        if not re.fullmatch(r"[a-z0-9][a-z0-9:,-]*", profile):
+            die("profile is a list such as wave1,member-billing,redis")
+        return [str(TEST_DB_TOOL), "test-db", "create", "--profile", profile, "--id", mine, "--lease-minutes", "120"]
+    if action != "query":
+        return [str(TEST_DB_TOOL), "test-db", action, mine]
+    if not re.match(r"\s*(select|with)\b", sql or "", re.I):
+        die("query takes one SELECT")
+    if not re.fullmatch(r"[a-z]+", database or "primary"):
+        die("database is a name such as primary")
+    return [str(TEST_DB_TOOL), "test-db", "query", mine, "--database", database or "primary", "--max-rows", "50", "--sql", sql]
+
+
+def cmd_test_db(args):
+    name = me(args)
+    if not load_agent(name).get("test_db"):
+        die(f"{name} may not run test_db (the lead turns it on with: team set {name} --test-db on)")
+    argv = test_db_command(name, args.action, getattr(args, "profile", None), getattr(args, "database", None),
+                           getattr(args, "sql", None))
+    started = time.time()
+    try:
+        r = subprocess.run(argv, cwd=str(TEST_DB_ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=TEST_DB_TIMEOUT, creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        die(f"test_db {args.action} was stopped at the {TEST_DB_TIMEOUT // 60}-minute limit")
+    out = re.sub(r"(?i)((?:password|pwd)\s*=\s*)[^;\s\"]+", r"\1(hidden)", r.stdout.decode("utf-8", "replace")).strip()
+    print(f"test_db {args.action} own-{name}: exit code {r.returncode} after {time.time() - started:.1f}s")
+    print(out[-6000:])
+    if r.returncode:
+        die(f"test_db {args.action} failed with exit code {r.returncode}")
+
+
 def cmd_ui_check(args):
     name = me(args)
     a = load_agent(name)
@@ -6753,6 +6810,15 @@ def mcp_tools():
                           "root, such as admin-shell-1-1. It needs its own installed node_modules.")),
           ["check"], lambda a: (cmd_ui_check, _ns(check=a["check"], spec=a.get("spec"), grep=a.get("grep"),
                                                   config=a.get("config"), worktree=a.get("worktree")))),
+        # Listed only for agents with "test_db": true (see cmd_mcp); cmd_test_db checks it again.
+        T("test_db", "agent", "Your own local test database (instance own-<your name>), run outside your sandbox because "
+          "it needs Docker. create: makes it (a few minutes) and says where its settings file for VODB_ENV_FILE is; "
+          "reset: back to the fresh seed; query: one SELECT, at most 50 rows; destroy: removes it, when you stop using it.",
+          dict(action=S("What to do.", enum=list(TEST_DB_ACTIONS)),
+               profile=S("create only: the seed, default wave1,member-billing,member-calc-a,redis."),
+               database=S("query only: default primary."), sql=S("query only: one SELECT.")),
+          ["action"], lambda a: (cmd_test_db, _ns(action=a["action"], profile=a.get("profile"),
+                                                  database=a.get("database"), sql=a.get("sql")))),
         T("team_agents", "both", "Who is on the team: name, state and role.", {}, [], lambda a: (cmd_agents, _ns())),
         # ---- specs
         T("spec_list", "both", "The OpenSpec board: every change by stage (backlog, in progress, in review, in QA, done) "
@@ -6976,6 +7042,9 @@ def cmd_mcp(args):
             allowed = False
         if not allowed:
             tools.pop("ui_check", None)
+        me_ = read_json(agent_dir(os.environ["TEAM_AGENT"]) / "agent.json") if os.environ.get("TEAM_AGENT") else None
+        if not (me_ or {}).get("test_db"):
+            tools.pop("test_db", None)
     project_prop = {"type": "string", "description": "Project id, when you lead more than one project."}
     wire = sys.stdout
     try:
@@ -8168,6 +8237,8 @@ def cli_parser():
     s.add_argument("--no-mcp-tools", action="store_true", help="remove every tool allow-list")
     s.add_argument("--ui-check", choices=("on", "off"),
                    help="the ui_check MCP tool: Playwright screenshots and the admin checks in its clone, outside its sandbox")
+    s.add_argument("--test-db", choices=("on", "off"),
+                   help="the test_db MCP tool: its own local test database, made and removed outside its sandbox")
     s.set_defaults(fn=cmd_set)
     s = sub.add_parser("memory")
     s.add_argument("name")
