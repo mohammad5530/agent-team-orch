@@ -2945,10 +2945,11 @@ def cmd_set(args):
             a["mcp_tools"].append(t)
     for d in getattr(args, "add_dir", None) or []:
         # Extra writable folders, as at spawn. A worktree's shared git folder lives outside the worktree,
-        # so an agent that must commit in a worktree needs it here (Codex blocks it otherwise).
+        # so an agent that must commit in a worktree needs it here (Codex blocks it otherwise). A single file is
+        # allowed too: a lock file in a folder whose other files the agent must not change.
         p = Path(d).resolve()
-        if not p.is_dir():
-            die(f"no such directory: {p}")
+        if not p.exists():
+            die(f"no such file or directory: {p}")
         if str(p) not in a.setdefault("add_dirs", []):
             a["add_dirs"].append(str(p))
     now = (model_label(a), a.get("effort"))
