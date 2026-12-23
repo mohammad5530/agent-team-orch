@@ -96,6 +96,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -6636,6 +6637,10 @@ def test_db_command(name, action, profile=None, database=None, sql=None):
     return [str(TEST_DB_TOOL), "test-db", "query", mine, "--database", database or "primary", "--max-rows", "50", "--sql", sql]
 
 
+def test_db_env_file(name):
+    return str(Path(tempfile.gettempdir()) / "vodb-test" / f"own-{name}" / ".env.vodb")
+
+
 def cmd_test_db(args):
     name = me(args)
     if not load_agent(name).get("test_db"):
@@ -6649,6 +6654,11 @@ def cmd_test_db(args):
     except subprocess.TimeoutExpired:
         die(f"test_db {args.action} was stopped at the {TEST_DB_TIMEOUT // 60}-minute limit")
     out = re.sub(r"(?i)((?:password|pwd)\s*=\s*)[^;\s\"]+", r"\1(hidden)", r.stdout.decode("utf-8", "replace")).strip()
+    if args.action == "create" and r.returncode and "already exists" in out:
+        # An agent that has lost the thread (a compacted session) asks again: its instance is there, so that is an answer, not a failure.
+        print(f"own-{name} already exists and is yours: go on with it (VODB_ENV_FILE={test_db_env_file(name)}). "
+              "Use reset for a fresh seed.")
+        return
     print(f"test_db {args.action} own-{name}: exit code {r.returncode} after {time.time() - started:.1f}s")
     print(out[-6000:])
     if r.returncode:

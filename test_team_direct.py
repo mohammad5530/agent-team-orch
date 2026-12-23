@@ -125,6 +125,16 @@ class DirectAgentTests(unittest.TestCase):
                 team.cmd_test_db(team._ns(action="create"))
             self.assertNotIn("abc123", str(said.call_args_list))
 
+    def test_asking_again_for_a_database_that_exists_is_no_failure(self):
+        a = self.spawn("codex-1", direct=True)
+        a["test_db"] = True
+        team.save_agent(a)
+        with mock.patch.dict(os.environ, {"TEAM_AGENT": "codex-1"}), mock.patch.object(team.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=1, stdout=b"An instance named 'own-codex-1' already exists.")
+            with mock.patch("builtins.print") as said:
+                team.cmd_test_db(team._ns(action="create"))
+        self.assertIn(".env.vodb", str(said.call_args_list))
+
     def test_the_mcp_tools_of_a_new_agent_can_be_narrowed(self):
         a = self.spawn("codex-1", direct=True, mcp=["gitlab"], mcp_tools=["gitlab/get_file"])
         self.assertEqual(["get_file"], team.mcp_tool_names(a, "gitlab"))
