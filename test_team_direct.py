@@ -189,6 +189,44 @@ class DirectAgentTests(unittest.TestCase):
         b["auto_review"] = True
         self.assertIn(never, flags(b))
 
+    def test_a_direct_agent_that_stops_half_way_is_sent_on_but_not_for_ever(self):
+        import subprocess
+        repo = Path(self.tmp.name) / "work"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        self.spawn("codex-1", direct=True, cwd=str(repo))
+        d = team.agent_dir("codex-1")
+        queue = d / "queue"
+
+        def ends(text):
+            for f in queue.glob("*.json"):
+                f.unlink()
+            a = team.load_agent("codex-1")
+            a["turns"] = a.get("turns", 0) + 1
+            team.save_agent(a)
+            (d / "turns").mkdir(exist_ok=True)
+            (d / "turns" / f"{a['turns']:04d}.last.md").write_text(text, encoding="utf-8")
+            return team.send_on("codex-1")
+
+        self.assertTrue(ends("The draft builds. Part a is incomplete."))
+        self.assertIn("Go on now", json.loads(next(queue.glob("*.json")).read_text(encoding="utf-8"))["text"])
+        self.assertFalse(team.send_on("codex-1"))       # a message is waiting already
+        self.assertTrue(ends("NOT READY: part a is incomplete."))
+        self.assertFalse(ends("Still not done."))       # nothing changed in its files: the brake
+        (repo / "new.cs").write_text("class A;", encoding="utf-8")
+        self.assertTrue(ends("I added a file."))
+        self.assertFalse(ends("**READY: M9**"))
+        self.assertFalse(ends("BLOCKED: every part needs a decision"))
+        (repo / "new.cs").write_text("class AB;", encoding="utf-8")
+        with mock.patch.object(team, "questions", return_value={"Q1": {"text": "Which?"}}):
+            self.assertFalse(ends("I wait for the answer."))
+        self.spawn("builder-1", cwd=str(repo))
+        for f in (team.agent_dir("builder-1") / "queue").glob("*.json"):
+            f.unlink()
+        self.assertFalse(team.send_on("builder-1"))
+
     def test_a_team_agent_gets_no_generated_rule_book(self):
         repo = Path(self.tmp.name) / "plain"
         repo.mkdir()

@@ -1960,6 +1960,55 @@ def cmd_run(args):
         diagnostic("runner", "runner exit", agent=name, pid=os.getpid(), reason=reason)
 
 
+DIRECT_IDLE_TURNS = 2                # a direct agent is sent on this often in a row without any change in its files
+DIRECT_DONE = re.compile(r"^[\s*#`>_]*(READY|BLOCKED|SAVED)\b")
+DIRECT_GO_ON = """(Automatic message from the team app.) Your turn ended, but the bundle is not finished: a finished one ends \
+with a report that starts with `READY:`. Go on now: read `.notes/state.md`, `git status`, and do the next step until the \
+part is built, tested and committed; then its PART note and the next part. An unfinished draft or a failing test is no \
+reason to end a turn. Only when nothing in the whole bundle can be done without the lead, end with a report that starts \
+with `BLOCKED:` and says for each part what blocks it."""
+
+
+def work_fingerprint(cwd):
+    """Changes whenever the agent's work does: its commit, or any changed or new file that git does not ignore."""
+    import hashlib
+    h = hashlib.sha1()
+    for args in (["rev-parse", "HEAD"], ["diff", "HEAD"], ["ls-files", "-o", "--exclude-standard"]):
+        r = subprocess.run(["git", "-C", str(cwd)] + args, capture_output=True, creationflags=NO_WINDOW)
+        h.update(r.stdout)
+    for rel in r.stdout.decode("utf-8", "replace").splitlines():
+        try:
+            st = (Path(cwd) / rel).stat()
+            h.update(f"{rel} {st.st_size} {st.st_mtime_ns}".encode("utf-8"))
+        except OSError:
+            pass
+    return h.hexdigest()
+
+
+def send_on(name):
+    """A direct agent that ends its turn in the middle of its bundle is sent on by itself, as a person would do with
+    "go on" (owner, 23 Dec: it must be able to do long tasks). Not when it reports READY or BLOCKED, waits for an answer
+    or has a message; and not again when its files stayed the same for DIRECT_IDLE_TURNS such turns."""
+    a = load_agent(name)
+    if not a.get("direct") or any((agent_dir(name) / "queue").glob("*.json")) or not (Path(a["cwd"]) / ".git").exists():
+        return False
+    last = read_text(agent_dir(name) / "turns" / f"{a.get('turns', 0):04d}.last.md")
+    answered = agent_dir(name) / "answers"
+    if DIRECT_DONE.match(last) or any(not (answered / f"{q}.json").exists() and not (answered / f"{q}.consumed").exists()
+                                      for q in questions(name)):
+        return False
+    path = agent_dir(name) / "sent-on.json"
+    old, now = read_json(path) or {}, work_fingerprint(a["cwd"])
+    idle = old.get("idle", 0) + 1 if old.get("work") == now else 0
+    if idle >= DIRECT_IDLE_TURNS:
+        diagnostic("runner", "direct agent not sent on: no change in its files", agent=name, idle=idle)
+        return False
+    atomic_write(path, json.dumps(dict(work=now, idle=idle, ts=time.time())))
+    enqueue(name, DIRECT_GO_ON)
+    diagnostic("runner", "direct agent sent on", agent=name, idle=idle)
+    return True
+
+
 def run_agent(name):
     adir = agent_dir(name)
     lock = adir / "runner.lock"
@@ -2004,6 +2053,7 @@ def run_agent(name):
                 unlink_retry(slot)
             if status != "ok":
                 return f"turn {status}"
+            send_on(name)
     finally:
         try:
             unlink_retry(adir / "turn.wait")
