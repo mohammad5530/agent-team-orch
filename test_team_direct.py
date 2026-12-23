@@ -67,6 +67,25 @@ class DirectAgentTests(unittest.TestCase):
         self.assertNotIn("tool_output_token_limit", " ".join(team.codex_cmd(a, "last.md")))
         self.assertIn("tool_output_token_limit=5000", " ".join(team.codex_cmd(self.spawn("builder-1"), "last.md")))
 
+    def test_a_direct_agent_compacts_at_300k_in_a_window_that_allows_it(self):
+        cmd = " ".join(team.codex_cmd(self.spawn("codex-1", direct=True), "last.md"))
+        self.assertIn("model_auto_compact_token_limit=300000", cmd)
+        self.assertNotIn("160000", cmd)
+        self.assertGreater(team.DIRECT_CONTEXT_WINDOW * 0.9, team.DIRECT_COMPACT_TOKENS)
+
+    def test_a_direct_agent_keeps_its_thread_when_a_new_task_or_a_failed_resume_comes(self):
+        a = dict(thread_id="thread-1", thread_task="first")
+        lost = "thread/resume failed: failed to read session metadata"
+        self.assertTrue(team.starts_new_thread(a, "second"))
+        self.assertTrue(team.drops_lost_thread(a, lost))
+        a["direct"] = True
+        self.assertFalse(team.starts_new_thread(a, "second"))
+        self.assertFalse(team.drops_lost_thread(a, lost))
+
+    def test_the_mcp_tools_of_a_new_agent_can_be_narrowed(self):
+        a = self.spawn("codex-1", direct=True, mcp=["gitlab"], mcp_tools=["gitlab/get_file"])
+        self.assertEqual(["get_file"], team.mcp_tool_names(a, "gitlab"))
+
     def test_only_a_direct_agent_with_command_rules_gets_a_trusted_folder(self):
         near = tempfile.TemporaryDirectory(prefix="team-test-", dir=Path(team.__file__).parent)   # a path without a dot
         self.addCleanup(near.cleanup)

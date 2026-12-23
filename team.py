@@ -1187,6 +1187,10 @@ def team_mcp(name):
                          PYTHONIOENCODING="utf-8"))
 
 
+DIRECT_COMPACT_TOKENS = 300_000      # owner, 23 Dec: a direct agent compacts its session at 300k
+DIRECT_CONTEXT_WINDOW = 400_000
+
+
 def codex_cmd(a, last_path, images=()):
     exe = os.environ.get("TEAM_CODEX_BIN") or shutil.which("codex")
     if not exe:
@@ -1216,6 +1220,10 @@ def codex_cmd(a, last_path, images=()):
         cfg += ["-c", f"tool_output_token_limit={int(proj['codex_tool_output_tokens'])}"]
     if int(proj.get("codex_compact_tokens") or 0) > 0:
         cfg += ["-c", f"model_auto_compact_token_limit={int(proj['codex_compact_tokens'])}"]
+    if a.get("direct"):
+        # Codex compacts at 90% of the window it assumes, if that is lower than the limit asked for.
+        cfg += ["-c", f"model_auto_compact_token_limit={DIRECT_COMPACT_TOKENS}",
+                "-c", f"model_context_window={DIRECT_CONTEXT_WINDOW}"]
     # MCP servers in the owner's Codex config may reach production systems:
     # they are off for team agents unless the lead names them with --mcp.
     own = team_mcp(a["name"])
@@ -1570,6 +1578,18 @@ def task_thread_key(node):
     return re.sub(r"-r\d+$", "", node)
 
 
+def starts_new_thread(a, task):
+    """Whether this graph task gets a fresh thread. A direct agent keeps its one thread for good (owner, 23 Dec): it is
+    its memory, and Codex compacts it when it gets long."""
+    return bool(task and a.get("thread_id") and a.get("thread_task") and a["thread_task"] != task and not a.get("direct"))
+
+
+def drops_lost_thread(a, error):
+    """Whether a thread that cannot be resumed is given up. Not a direct agent's: the failure shows, the lead decides
+    (`team reset`)."""
+    return bool(a.get("thread_id") and "thread/resume failed" in (error or "") and not a.get("direct"))
+
+
 def run_turn(name, files, msgs, answer_receipts=()):
     a = load_agent(name)
     adir = agent_dir(name)
@@ -1585,7 +1605,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
     # against ~22k for a fresh one. The same task, its fix rounds (<task>-r2, -r3) and lead messages with no task keep
     # the thread; the brief, the rules and the agent's memory file carry what a new task needs.
     task = next((task_thread_key(m["node"]) for m in msgs if m.get("node")), "")
-    if task and a.get("thread_id") and a.get("thread_task") and a["thread_task"] != task:
+    if starts_new_thread(a, task):
         a.setdefault("past_threads", []).append(a["thread_id"])
         a["thread_id"] = None
         save_agent(a)
@@ -1763,7 +1783,7 @@ def run_turn(name, files, msgs, answer_receipts=()):
         # Codex cannot resume a thread whose rollout is gone (gsa, 5 Dec: "thread/resume failed: no rollout found for
         # thread id ..."; later "thread/resume failed: failed to read thread: thread-store internal error: failed to
         # read session metadata"). Every later turn would fail the same way, so drop the thread: the next turn starts fresh.
-        if backend == "codex" and st["status"] == "failed" and "thread/resume failed" in (st["error"] or "") and a.get("thread_id"):
+        if backend == "codex" and st["status"] == "failed" and drops_lost_thread(a, st["error"]):
             cur = load_agent(name)
             if cur.get("thread_id") == a["thread_id"]:
                 cur.setdefault("past_threads", []).append(cur["thread_id"])
@@ -1962,7 +1982,7 @@ def make_worktree(name, branch=None):
 def create_agent(name, text, backend="codex", role="", cwd=None, model=None, effort=None,
                  sandbox="workspace-write", network=False, add_dirs=(), mcp=(), group="", worktree=None,
                  turn_timeout=None, context=None, images=None, node=None, artifacts=None, rules=None, limits=None,
-                 read_dirs=(), direct=False):
+                 read_dirs=(), direct=False, mcp_tools=()):
     """Register an agent and give it its first brief. Dies with a message if it cannot."""
     if not NAME_RE.match(name or ""):
         die("agent names are lowercase letters, digits and dashes (max 31)")
@@ -1993,7 +2013,7 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
                            options=dict(backend=backend, role=role, cwd=str(cwd) if cwd else None, model=model, effort=effort,
                                         sandbox=sandbox, network=bool(network), add_dirs=list(add_dirs or []), mcp=list(mcp or []),
                                         group=group, worktree=worktree, turn_timeout=turn_timeout, rules=rules, limits=limits,
-                                        read_dirs=read_dirs, direct=bool(direct))))
+                                        read_dirs=read_dirs, direct=bool(direct), mcp_tools=list(mcp_tools or []))))
     if worktree is not None:
         cwd = make_worktree(name, worktree or None)
     cwd = Path(cwd or proj["root"]).resolve()
@@ -2017,6 +2037,8 @@ def create_agent(name, text, backend="codex", role="", cwd=None, model=None, eff
         a["limits"] = limits
     if read_dirs:
         a["read_dirs"] = read_dirs
+    if mcp_tools:
+        a["mcp_tools"] = list(mcp_tools)
     save_agent(a)
     if rules and rules.strip():
         atomic_write(agent_rules_path(name), rules.strip() + "\n")
@@ -2039,11 +2061,12 @@ def cmd_spawn(args):
                      effort=args.effort, sandbox=args.sandbox, network=args.network, add_dirs=args.add_dir,
                      mcp=args.mcp, group=args.group, worktree=args.worktree, turn_timeout=args.turn_timeout,
                      context=context, images=images, artifacts=arts, rules=rules, limits=limits,
-                     read_dirs=g("read_dir"), direct=bool(g("direct")))
+                     read_dirs=g("read_dir"), direct=bool(g("direct")), mcp_tools=g("mcp_tool"))
     extra =(f", {len(context)} context item(s)" if context else "") + (f", {len(images)} image(s)" if images else "") \
         + (f", artifact(s) {', '.join(arts)}" if arts else "")
     print(f"spawned {a['name']} ({a['backend']}, {a['sandbox']}, cwd {a['cwd']}{extra}). Follow with: team wait")
-    dag_advance()
+    if not a.get("direct"):         # a direct agent takes no graph tasks, so it moves no graph
+        dag_advance()
 
 
 def cmd_send(args):
@@ -8006,6 +8029,8 @@ def cli_parser():
     s.add_argument("--read-dir", action="append", metavar="DIR",
                    help="a folder the agent may read but not write (repeatable; Antigravity needs it outside its workspace)")
     s.add_argument("--mcp", action="append", help="keep this MCP server from the Codex config enabled")
+    s.add_argument("--mcp-tool", action="append", metavar="SERVER/TOOL",
+                   help="allow only these tools of a server (repeatable)")
     s.add_argument("--group", help="a label to group agents by (a squad, a feature)")
     s.add_argument("--worktree", nargs="?", const="", metavar="BRANCH",
                    help="give the agent its own git worktree of the project (branch team/NAME unless named)")
