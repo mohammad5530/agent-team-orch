@@ -645,7 +645,7 @@ export default function App() {
             ]}
           />
         )}
-        {pid && <CopyLink path={chats ? routeOf(pid, route.agent ?? selected?.name) : viewRoute(pid, view, ...route.item)} label="Copy link" />}
+        {pid && <CopyLink path={selected && chats ? routeOf(pid, selected.name) : viewRoute(pid, view, ...route.item)} label="Copy link" />}
         <div className="ml-auto flex items-center gap-2 text-[12.5px]">
           {pid && scope.controls && <LeadNote project={pid} />}
           {error ? <Badge tone="danger" dot>server not reachable</Badge> : <Badge tone={live ? "success" : "neutral"} dot>{live ? "Live" : "Connecting"}</Badge>}
