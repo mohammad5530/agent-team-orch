@@ -2187,11 +2187,27 @@ def cmd_spawn(args):
         dag_advance()
 
 
+def keep_lead_word(agent, title, text):
+    """A direct agent works for hours in one chat, and each compaction drops what the lead said: codex-3 asked an answered
+    question again 17 minutes later (23 Dec). So every answer and message also goes into its notes, word for word."""
+    if not agent.get("direct"):
+        return
+    path = Path(agent["cwd"]) / ".notes" / "lead-answers.md"
+    try:
+        path.parent.mkdir(exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"\n## {time.strftime('%d %b %H:%M')} {' '.join(title.split())[:160]}\n\n{text.strip()}\n")
+    except OSError as e:                         # the message itself must still go out
+        diagnostic("runner", "lead's words not kept in the notes", agent=agent["name"], reason=str(e))
+
+
 def cmd_send(args):
-    load_agent(args.name)
+    a = load_agent(args.name)
     arts = gather_artifacts(getattr(args, "artifact", None))
     context, images = gather_context(args), gather_images(args)
-    enqueue(args.name, text_arg(args), context=context, images=images, artifacts=arts)
+    text = text_arg(args)
+    enqueue(args.name, text, context=context, images=images, artifacts=arts)
+    keep_lead_word(a, "Message: " + text.strip().split("\n")[0], text)
     start_runner(args.name)
     t = active_turn(args.name)
     delivery = "delivered at its next team call or when it ends" if not (arts or context or images) else "delivered when it ends"
@@ -2213,7 +2229,7 @@ def cmd_broadcast(args):
 
 def cmd_answer(args):
     name = args.name
-    load_agent(name)
+    a = load_agent(name)
     qid = args.qid.strip().upper()
     if qid.isdigit():                       # "12" means Q12
         qid = f"Q{qid}"
@@ -2226,6 +2242,7 @@ def cmd_answer(args):
             diagnostic("runner", "answer refused", agent=name, reason="question is not open",
                        qid=qid if re.fullmatch(r"Q[0-9]+", qid) else None, open_ids=open_ids)
             die(f"{name} has no open question {qid} (open: {', '.join(open_ids) or 'none'})")
+        asked = str((open_questions(name).get(qid) or {}).get("text") or "").strip()
         for f in pending(name):
             if (read_json(f) or {}).get("qid") == qid:
                 archive_message(f, "superseded")
@@ -2233,6 +2250,7 @@ def cmd_answer(args):
         answer.with_suffix(".consumed").unlink(missing_ok=True)
         if not later:
             enqueue(name, text, qid=qid)
+    keep_lead_word(a, f"{qid}: {asked}", (f"You asked: {asked}\n\n" if asked else "") + f"Answer: {text.strip()}")
     log_answer_on_task(name, qid, text)
     diagnostic("runner", "answer recorded", agent=name, qid=qid, later=later)
     if later:

@@ -270,6 +270,23 @@ class DirectAgentTests(unittest.TestCase):
         self.assertIn("script error", got[1]["args"])
         self.assertIn("something_new", got[2]["args"])
 
+    def test_the_leads_words_are_kept_in_the_notes_of_a_direct_agent(self):
+        repos = {n: Path(self.tmp.name) / n for n in ("codex-1", "builder-1")}
+        for n, repo in repos.items():
+            repo.mkdir()
+            self.spawn(n, cwd=str(repo), **({"direct": True} if n == "codex-1" else {}))
+        with mock.patch.object(team, "start_runner"), \
+                mock.patch.object(team, "questions", return_value={"Q1": {"text": "Which setting?"}}):
+            for n in repos:
+                team.cmd_answer(team._ns(name=n, qid="Q1", text=["The named one."], file=None))
+                team.cmd_send(team._ns(name=n, text=["Merge main later.\nNot now."], file=None))
+        kept = (repos["codex-1"] / ".notes" / "lead-answers.md").read_text(encoding="utf-8")
+        self.assertIn("Q1: Which setting?", kept)
+        self.assertIn("Answer: The named one.", kept)
+        self.assertIn("Message: Merge main later.", kept)
+        self.assertIn("Not now.", kept)
+        self.assertFalse((repos["builder-1"] / ".notes").exists())
+
     def test_the_shared_rules_name_the_agent_that_reads_them(self):
         self.direct_rules("Your database is `own-{agent}`.")
         team.group_rules_path("auto-review").write_text("Its clone is _wt/{agent}.", encoding="utf-8")
